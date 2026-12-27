@@ -1,0 +1,409 @@
+//! Qwen4 DFlash2. Draft attention uses its own bounded 2048-token history.
+//! Only confirmed target tokens may update that history or the target state.
+use super::{Model, Sequence, greedy, math::*};
+use anyhow::{Result, ensure};
+use pmoe_format::Archive;
+use rayon::prelude::*;
+use std::{collections::VecDeque, path::Path};
+
+const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
+const SWA: usize = 2048;
+#[derive(Debug)]
+pub struct DraftPolicy {
+    limit: Option<usize>,
+    adaptive: usize,
+    acceptance: f32,
+    hit_rate: f32,
+    pub proposed: usize,
+    pub accepted: usize,
+    pub rounds: usize,
+}
+impl Default for DraftPolicy {
+    fn default() -> Self {
+        Self {
+            limit: None,
+            adaptive: 2,
+            acceptance: 0.5,
+            hit_rate: 0.5,
+            proposed: 0,
+            accepted: 0,
+            rounds: 0,
+        }
+    }
+}
+impl DraftPolicy {
+    pub fn set_limit(&mut self, limit: Option<usize>) -> Result<()> {
+        ensure!(
+            limit.is_none_or(|x| (1..=6).contains(&x)),
+            "draft length must be 1..=6"
+        );
+        self.limit = limit;
+        Ok(())
+    }
+    pub fn length(&self) -> usize {
+        self.limit.unwrap_or(self.adaptive)
+    }
+    pub fn observe(&mut self, accepted: usize, proposed: usize, hits: usize, requests: usize) {
+        if proposed == 0 {
+            return;
+        }
+        assert!(accepted <= proposed && hits <= requests);
+        self.rounds += 1;
+        self.accepted += accepted;
+        self.proposed += proposed;
+        self.acceptance = 0.75 * self.acceptance + 0.25 * accepted as f32 / proposed as f32;
+        if requests != 0 {
+            self.hit_rate = 0.75 * self.hit_rate + 0.25 * hits as f32 / requests as f32;
+        }
+        let usefulness = self.acceptance * (0.7 + 0.3 * self.hit_rate);
+        if usefulness > 0.66 {
+            self.adaptive = (self.adaptive + 1).min(6);
+        } else if usefulness < 0.37 {
+            self.adaptive = (self.adaptive - 1).max(1);
+        }
+    }
+}
+struct Dynamic {
+    proj: Matrix,
+    base: Vec<f32>,
+}
+impl Dynamic {
+    fn load(m: &Archive, prefix: &str) -> Result<Self> {
+        Ok(Self {
+            proj: Matrix::load(m, &format!("{prefix}_conv_proj.weight"), 2048, 512)?,
+            base: vector(m, &format!("{prefix}_conv_base"), 8192)?,
+        })
+    }
+    fn apply(&self, x: &[Vec<f32>], coeff: &[Vec<f32>], side: usize) -> Vec<Vec<f32>> {
+        x.iter()
+            .enumerate()
+            .map(|(i, now)| {
+                (0..2048)
+                    .map(|j| {
+                        let c = &coeff[i][side * 256..];
+                        let base = &self.base[side * 4096..];
+                        let current = now[j] * (base[j] + c[j / 16]);
+                        if i == 0 {
+                            current
+                        } else {
+                            current + x[i - 1][j] * (base[2048 + j] + c[128 + j / 16])
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+struct Pair {
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+struct Block {
+    gamma: Vec<f32>,
+    ffn_gamma: Vec<f32>,
+    q_gamma: Vec<f32>,
+    k_gamma: Vec<f32>,
+    attn: Dynamic,
+    ffn: Dynamic,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    out: Matrix,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    context: VecDeque<Pair>,
+}
+impl Block {
+    fn load(a: &Archive, i: usize) -> Result<Self> {
+        let name = |k: &str| format!("blk.{i}.{k}.weight");
+        let mat = |k: &str, n, m| Matrix::load(a, &name(k), n, m);
+        Ok(Self {
+            gamma: vector(a, &name("attn_norm"), 2048)?,
+            ffn_gamma: vector(a, &name("ffn_norm"), 2048)?,
+            q_gamma: vector(a, &name("attn_q_norm"), 128)?,
+            k_gamma: vector(a, &name("attn_k_norm"), 128)?,
+            attn: Dynamic::load(a, &format!("blk.{i}.attn"))?,
+            ffn: Dynamic::load(a, &format!("blk.{i}.ffn"))?,
+            q: mat("attn_q", 2048, 2048)?,
+            k: mat("attn_k", 2048, 256)?,
+            v: mat("attn_v", 2048, 256)?,
+            out: mat("attn_output", 2048, 2048)?,
+            gate: mat("ffn_gate", 2048, 6144)?,
+            up: mat("ffn_up", 2048, 6144)?,
+            down: mat("ffn_down", 6144, 2048)?,
+            context: VecDeque::new(),
+        })
+    }
+    fn kv(&self, x: &[f32], pos: usize) -> Pair {
+        let mut k = self.k.mv(x);
+        for row in k.chunks_exact_mut(128) {
+            norm(row, &self.k_gamma);
+            rotate(row, pos, 128, 1e7);
+        }
+        Pair { k, v: self.v.mv(x) }
+    }
+    fn run(&self, h: &mut [Vec<f32>], pos: usize) {
+        let mut x = h.to_vec();
+        for row in &mut x {
+            norm(row, &self.gamma);
+        }
+        let coeff: Vec<_> = x.iter().map(|r| self.attn.proj.mv(r)).collect();
+        let x = self.attn.apply(&x, &coeff, 0);
+        let noise: Vec<_> = x
+            .iter()
+            .enumerate()
+            .map(|(i, r)| self.kv(r, pos + i))
+            .collect();
+        let outputs: Vec<_> = x
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut query = self.q.mv(r);
+                let mut out = vec![0.; 2048];
+                let skip = (self.context.len() + i + 1).saturating_sub(SWA);
+                for (head, (q, dst)) in query
+                    .chunks_exact_mut(128)
+                    .zip(out.chunks_exact_mut(128))
+                    .enumerate()
+                {
+                    norm(q, &self.q_gamma);
+                    rotate(q, pos + i, 128, 1e7);
+                    let base = (head / 8) * 128;
+                    let visible = || self.context.iter().chain(noise[..=i].iter()).skip(skip);
+                    let mut scores: Vec<_> = visible()
+                        .map(|pair| dot(q, &pair.k[base..base + 128]) * 128f32.sqrt().recip())
+                        .collect();
+                    softmax(&mut scores);
+                    for (pair, s) in visible().zip(scores) {
+                        for (a, b) in dst.iter_mut().zip(&pair.v[base..base + 128]) {
+                            *a += s * b;
+                        }
+                    }
+                }
+                self.out.mv(&out)
+            })
+            .collect();
+        let mut hidden = self.attn.apply(&outputs, &coeff, 1);
+        for (residual, n) in h.iter_mut().zip(&mut hidden) {
+            for (a, b) in residual.iter_mut().zip(n.iter_mut()) {
+                *a += *b;
+                *b = *a;
+            }
+            norm(n, &self.ffn_gamma);
+        }
+        let coeff: Vec<_> = hidden.iter().map(|r| self.ffn.proj.mv(r)).collect();
+        let inputs = self.ffn.apply(&hidden, &coeff, 0);
+        let outputs: Vec<_> = inputs
+            .par_iter()
+            .map(|r| {
+                let mut gate = self.gate.mv(r);
+                for (g, u) in gate.iter_mut().zip(self.up.mv(r)) {
+                    *g = silu(*g) * u;
+                }
+                self.down.mv(&gate)
+            })
+            .collect();
+        for (row, y) in h.iter_mut().zip(self.ffn.apply(&outputs, &coeff, 1)) {
+            for (a, b) in row.iter_mut().zip(y) {
+                *a += b;
+            }
+        }
+    }
+}
+pub struct Draft {
+    encoder: Matrix,
+    enc_norm: Vec<f32>,
+    blocks: Vec<Block>,
+    gamma: Vec<f32>,
+    prev: Matrix,
+    next: Matrix,
+    selector: Matrix,
+    mask: u32,
+    pos: usize,
+    pub policy: DraftPolicy,
+}
+fn lookup(t: &Matrix, id: u32) -> Result<Vec<f32>> {
+    ensure!((id as usize) < t.shape.rows(), "invalid selector id");
+    let size = t.shape.row_size();
+    let start = id as usize * size;
+    let mut r = vec![0.; t.shape.dims[0]];
+    t.shape.kind.decode(&t.data[start..start + size], &mut r)?;
+    Ok(r)
+}
+impl Draft {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let a = Archive::open(path)?;
+        ensure!(
+            a.text("general.architecture")? == "dflash"
+                && a.ints("dflash.target_layers")? == [20, 24, 28, 32, 36],
+            "expected Qwen4 DFlash2"
+        );
+        for (name, value) in [
+            ("block_count", 5),
+            ("conv_group_size", 16),
+            ("conv_kernel_size", 2),
+            ("selector_rank", 256),
+            ("selector_top_k", 16),
+            ("attention.causal", 1),
+            ("attention.sliding_window", 2048),
+            ("rope.dimension_count", 128),
+            ("block_size", 8),
+        ] {
+            ensure!(
+                a.int(&format!("dflash.{name}"))? == value,
+                "unsupported draft {name}"
+            );
+        }
+        ensure!(
+            a.text("dflash.target_feature_tap").unwrap_or("layer_input") == "layer_input",
+            "unsupported target tap"
+        );
+        let mask = a.int("tokenizer.ggml.mask_token_id")?.try_into()?;
+        ensure!(mask < 248320, "invalid mask id");
+        Ok(Self {
+            mask,
+            encoder: Matrix::load(&a, "fc.weight", 10240, 2048)?,
+            enc_norm: vector(&a, "enc.output_norm.weight", 2048)?,
+            blocks: (0..5).map(|i| Block::load(&a, i)).collect::<Result<_>>()?,
+            gamma: vector(&a, "output_norm.weight", 2048)?,
+            selector: Matrix::load(&a, "selector_hidden.weight", 2048, 256)?,
+            prev: Matrix::load(&a, "selector_predecessor.weight", 256, 248320)?,
+            next: Matrix::load(&a, "selector_successor.weight", 256, 248320)?,
+            pos: 0,
+            policy: DraftPolicy::default(),
+        })
+    }
+    pub fn reset(&mut self, pos: usize) {
+        self.pos = pos;
+        for b in &mut self.blocks {
+            b.context.clear();
+        }
+    }
+    pub fn target_step(
+        &mut self,
+        m: &mut Model,
+        seq: &mut Sequence,
+        id: u32,
+        logits: bool,
+    ) -> Result<Vec<f32>> {
+        if seq.pos() != self.pos {
+            self.reset(seq.pos());
+        }
+        let mut features = Vec::with_capacity(10240);
+        let y = m.trace_step(seq, id, logits, |i, h| {
+            if TAPS.contains(&(i + 1)) {
+                for j in 0..2048 {
+                    features.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
+                }
+            }
+        })?;
+        let mut encoded = self.encoder.mv(&features);
+        norm(&mut encoded, &self.enc_norm);
+        for block in &mut self.blocks {
+            if block.context.len() == SWA {
+                block.context.pop_front();
+            }
+            block.context.push_back(block.kv(&encoded, self.pos));
+        }
+        self.pos += 1;
+        Ok(y)
+    }
+    pub fn propose(&self, m: &Model, anchor: u32, n: usize) -> Result<Vec<u32>> {
+        ensure!((1..=6).contains(&n), "invalid draft length");
+        let embedding = |id: u32| -> Result<Vec<f32>> {
+            let k = "token_embd.weight";
+            let mut r = vec![0.; 2048];
+            m.arch
+                .tensor(k)?
+                .kind
+                .decode(&m.arch.row(k, id as usize)?, &mut r)?;
+            Ok(r)
+        };
+        let mut h = vec![embedding(self.mask)?; n + 1];
+        h[0] = embedding(anchor)?;
+        for block in &self.blocks {
+            block.run(&mut h, self.pos);
+        }
+        let mut result = Vec::with_capacity(n);
+        let mut prev = anchor;
+        for row in &mut h[1..] {
+            norm(row, &self.gamma);
+            let logits = m.output.mv(row);
+            let candidates = top(&logits, 16);
+            let mut gate = self.selector.mv(row);
+            for (v, p) in gate.iter_mut().zip(lookup(&self.prev, prev)?) {
+                *v *= p;
+            }
+            let mut scores = Vec::with_capacity(16);
+            for &idx in &candidates {
+                scores.push(logits[idx] + dot(&lookup(&self.next, idx as u32)?, &gate));
+            }
+            prev = candidates[greedy(&scores)? as usize] as u32;
+            result.push(prev);
+        }
+        Ok(result)
+    }
+    /// Greedy CPU reference. Verify from the anchor and stop on the first
+    /// mismatch. The returned next anchor has not been consumed yet.
+    pub fn verify(
+        &mut self,
+        m: &mut Model,
+        seq: &mut Sequence,
+        anchor: u32,
+        limit: usize,
+        eos: u32,
+    ) -> Result<(Vec<u32>, u32)> {
+        ensure!(limit > 0 && seq.pos() < seq.capacity(), "no room to verify");
+        let n = self
+            .policy
+            .length()
+            .min(limit - 1)
+            .min(seq.capacity() - seq.pos() - 1);
+        let guesses = if n == 0 {
+            vec![]
+        } else {
+            self.propose(m, anchor, n)?
+        };
+        let mut verified = vec![anchor];
+        let mut hits = 0;
+        let next = loop {
+            let id = *verified.last().unwrap();
+            let logits = self.target_step(m, seq, id, true)?;
+            hits += m.metrics.iter().map(|l| l.cache_hits).sum::<usize>();
+            let exact = greedy(&logits)?;
+            if exact == eos || guesses.get(verified.len() - 1) != Some(&exact) {
+                break exact;
+            }
+            verified.push(exact);
+        };
+        self.policy.observe(
+            verified.len() - 1,
+            guesses.len(),
+            hits,
+            verified.len() * 320,
+        );
+        Ok((verified, next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn policy_tracks_reuse_and_limits() {
+        let mut policy = DraftPolicy::default();
+        for _ in 0..20 {
+            policy.observe(4, 4, 95, 100);
+        }
+        assert_eq!(policy.length(), 6);
+        policy.set_limit(Some(3)).unwrap();
+        for _ in 0..20 {
+            policy.observe(0, 4, 0, 100);
+        }
+        assert_eq!(policy.length(), 3);
+        policy.set_limit(None).unwrap();
+        assert_eq!(policy.length(), 1);
+        assert!(policy.set_limit(Some(7)).is_err());
+    }
+}

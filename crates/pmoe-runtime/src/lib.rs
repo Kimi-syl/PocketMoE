@@ -1,5 +1,9 @@
 //! Text-only Qwen4-35B-A3B inference, independent of external tensor runtimes.
 mod attention;
+mod session;
+pub use session::{Session, Turn};
+mod dflash;
+pub use dflash::{Draft, DraftPolicy};
 mod math;
 mod moe;
 mod recurrent;
@@ -146,11 +150,12 @@ impl Model {
             observe(i, &h);
         }
         seq.commit_token(id)?;
-        Ok(if logits {
-            self.output.mv(&self.head.mix(&h).0)
-        } else {
-            vec![]
-        })
+        if !logits {
+            return Ok(vec![]);
+        }
+        let scores = self.output.mv(&self.head.mix(&h).0);
+        seq.next_greedy = Some(greedy(&scores)?);
+        Ok(scores)
     }
 }
 pub fn greedy(logits: &[f32]) -> Result<u32> {

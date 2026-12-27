@@ -1,0 +1,29 @@
+use pmoe_quant::{Input, Kind};
+#[test]
+fn dot_preserves_scalar_rounding() {
+    let mut seed = 12345u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q8_0] {
+        for size in [256, 512, 2048, 8192] {
+            for _ in 0..20 {
+                let x: Vec<_> = (0..size).map(|_| (random() as i8) as f32 / 81.).collect();
+                let mut row: Vec<_> = (0..kind.bytes(size).unwrap()).map(|_| random()).collect();
+                for b in row.chunks_exact_mut(kind.block().1) {
+                    b[1] = 0x23;
+                    if kind != Kind::Q8_0 {
+                        b[3] = 0x21;
+                    }
+                }
+                let a = Input::new(kind, &x);
+                assert_eq!(
+                    a.dot(&row).to_bits(),
+                    a.portable(&row).to_bits(),
+                    "{kind:?}/{size}"
+                );
+            }
+        }
+    }
+}

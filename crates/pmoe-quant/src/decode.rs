@@ -1,6 +1,10 @@
 use crate::Kind::{self, *};
 use anyhow::{Result, ensure};
 use half::{bf16, f16};
+#[cfg(target_arch = "aarch64")]
+mod arm;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 #[inline(always)]
 fn u16at(b: &[u8], i: usize) -> u16 {
@@ -261,6 +265,28 @@ impl<'a> Input<'a> {
         input
     }
     pub fn dot(&self, row: &[u8]) -> f32 {
+        let (q, n) = self.kind.block();
+        assert!(self.x.len().is_multiple_of(q) && row.len() == self.x.len() / q * n);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 check above and exact block counts.
+            unsafe {
+                match self.kind {
+                    Q4K => return x86::dot_k::<false>(self, row),
+                    Q5K => return x86::dot_k::<true>(self, row),
+                    Q8_0 => return x86::dot_q8(self, row),
+                    _ => {}
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.kind == Q8_0 && std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: runtime NEON check above and exact block counts.
+            return unsafe { arm::dot_q8(self, row) };
+        }
+        self.portable(row)
+    }
+    pub fn portable(&self, row: &[u8]) -> f32 {
         let k = self.kind;
         let (q, n) = k.block();
         assert_eq!(row.len() * q, self.x.len() * n);

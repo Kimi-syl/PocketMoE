@@ -23,6 +23,7 @@ pub struct Sequence {
     dirty: Vec<bool>,
     state: Vec<f32>,
     hashes: Vec<[u8; 32]>,
+    pub next_greedy: Option<u32>,
 }
 impl Sequence {
     pub fn new(capacity: usize) -> Result<Self> {
@@ -37,6 +38,7 @@ impl Sequence {
             dirty: vec![],
             state: vec![0.; STATE],
             hashes: vec![],
+            next_greedy: None,
         })
     }
     pub fn capacity(&self) -> usize {
@@ -62,6 +64,7 @@ impl Sequence {
         self.pages.clear();
         self.dirty.clear();
         self.hashes.clear();
+        self.next_greedy = None;
         self.tokens.clear();
         self.state.fill(0.);
     }
@@ -74,6 +77,7 @@ impl Sequence {
             "missing current page"
         );
         self.tokens.push(id);
+        self.next_greedy = None;
         Ok(())
     }
     pub fn delta(&mut self, i: usize) -> (&mut [f32], &mut [f32]) {

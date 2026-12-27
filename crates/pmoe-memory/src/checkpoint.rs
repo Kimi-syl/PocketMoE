@@ -11,8 +11,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const MAGIC: &[u8; 8] = b"PMOEST01";
-const HEADER: usize = 8 + 32 + 8 + 4 + 4;
+const MAGIC: &[u8; 8] = b"PMOEST02";
+const HEADER: usize = 8 + 32 + 8 + 4 + 4 + 4;
 pub struct Checkpoint {
     dir: PathBuf,
     model: [u8; 32],
@@ -83,6 +83,7 @@ impl Checkpoint {
         write(&epoch.to_le_bytes())?;
         write(&(seq.capacity as u32).to_le_bytes())?;
         write(&(seq.pos() as u32).to_le_bytes())?;
+        write(&seq.next_greedy.unwrap_or(u32::MAX).to_le_bytes())?;
         for key in &seq.hashes {
             write(key)?;
         }
@@ -146,6 +147,9 @@ impl Checkpoint {
         let mut h = blake3::Hasher::new();
         h.update(&header);
         let mut seq = Sequence::new(capacity)?;
+        let next = u32::from_le_bytes(header[56..60].try_into()?);
+        ensure!(next == u32::MAX || next < 248320, "invalid next token");
+        seq.next_greedy = (next != u32::MAX).then_some(next);
         for _ in 0..n {
             let mut key = [0; 32];
             f.read_exact(&mut key)?;

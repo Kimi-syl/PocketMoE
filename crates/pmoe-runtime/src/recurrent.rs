@@ -76,7 +76,7 @@ impl Delta {
     }
 }
 pub struct Ple {
-    table: Archive,
+    pub(crate) table: Archive,
     multipliers: [u64; 3],
     sizes: [u64; 16],
     offsets: [u64; 16],

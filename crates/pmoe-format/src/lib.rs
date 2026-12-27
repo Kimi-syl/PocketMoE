@@ -141,6 +141,34 @@ pub struct Archive {
     pub data_end: u64,
 }
 impl Archive {
+    /// Cheap session identity using metadata and sample spans, identical for
+    /// packed and original weights. Full-file integrity is checked by verify().
+    pub fn session_identity(&self, ple: &Archive) -> Result<[u8; 32]> {
+        let mut hash = blake3::Hasher::new();
+        for a in [self, ple] {
+            let mut buf = vec![0; 1 << 20];
+            let mut remaining = a.header_len;
+            let mut at = if a.packed { ALIGN } else { 0 };
+            while remaining > 0 {
+                let n = remaining.min(buf.len() as u64) as usize;
+                read_at(&a.file, at, &mut buf[..n])?;
+                hash.update(&buf[..n]);
+                at += n as u64;
+                remaining -= n as u64;
+            }
+            for t in a.tensors.values() {
+                let n = t.plane_size().min(256);
+                for off in [
+                    t.offset,
+                    t.plane(t.planes() - 1)? + (t.plane_size() - n) as u64,
+                ] {
+                    read_at(&a.file, off, &mut buf[..n])?;
+                    hash.update(&buf[..n]);
+                }
+            }
+        }
+        Ok(*hash.finalize().as_bytes())
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::parse(File::open(path.as_ref())?)
             .with_context(|| format!("reading {}", path.as_ref().display()))
