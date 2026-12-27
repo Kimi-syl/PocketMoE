@@ -1,1 +1,180 @@
+//! Text-only Qwen4-35B-A3B inference, independent of external tensor runtimes.
+mod attention;
+mod math;
+mod moe;
+mod recurrent;
+use anyhow::{Result, ensure};
+use attention::Qsa;
+use math::Matrix;
+use moe::{Mixer, Moe, combine};
+use pmoe_cache::Ring;
+use pmoe_format::Archive;
+pub use pmoe_memory::{MAX_CTX, Sequence};
+use recurrent::{Delta, Ple};
+use std::{path::Path, time::Instant};
 
+#[derive(Debug, Default, Clone)]
+pub struct LayerMetrics {
+    pub layer: usize,
+    pub read_us: u64,
+    pub cache_hits: usize,
+    pub prefetch_hits: usize,
+    pub prefetched: usize,
+    pub total_us: u64,
+}
+enum Attention {
+    Delta(Delta),
+    Sparse(Qsa),
+}
+struct Layer {
+    attn_mix: Mixer,
+    ffn_mix: Mixer,
+    attn: Attention,
+    moe: Moe,
+}
+pub struct Model {
+    arch: Archive,
+    layers: Vec<Layer>,
+    ple: Ple,
+    head: Mixer,
+    output: Matrix,
+    ring: Ring,
+    pub metrics: Vec<LayerMetrics>,
+    pub prefetch: bool,
+}
+impl Model {
+    pub fn open(
+        first: impl AsRef<Path>,
+        second: impl AsRef<Path>,
+        cache_bytes: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        let arch = Archive::open(first)?;
+        ensure!(
+            arch.text("general.architecture")? == "qwen4exp"
+                && arch.int("qwen4exp.block_count")? == 41
+                && arch.int("qwen4exp.expert_used_count")? == 8,
+            "expected Qwen4-35B-A3B"
+        );
+        ensure!(
+            arch.tensor("token_embd.weight")?.dims == [2048, 248320],
+            "unsupported vocabulary"
+        );
+        let ring = Ring::new(&arch, 40, cache_bytes, workers)?;
+        ensure!(ring.capacity() >= 24, "allocate at least 24 expert slots");
+        let ple = Ple::load(&arch, Archive::open(second)?)?;
+        let mut layers = Vec::new();
+        let recurrent = arch.ints("qwen4exp.attention.recurrent_layers")?;
+        ensure!(recurrent.len() == 41, "incorrect recurrent schedule");
+        for (i, &r) in recurrent.iter().take(40).enumerate() {
+            ensure!((r != 0) == (i % 4 != 3), "wrong layer schedule");
+            let attn = if r != 0 {
+                Attention::Delta(Delta::load(&arch, i)?)
+            } else {
+                Attention::Sparse(Qsa::load(&arch, i)?)
+            };
+            layers.push(Layer {
+                attn_mix: Mixer::load(&arch, &format!("blk.{i}.hc_attn"), false)?,
+                ffn_mix: Mixer::load(&arch, &format!("blk.{i}.hc_ffn"), false)?,
+                attn,
+                moe: Moe::load(&arch, i)?,
+            });
+        }
+        let head = Mixer::load(&arch, "output_hc", true)?;
+        let output = Matrix::load(&arch, "output.weight", 2048, 248320)?;
+        Ok(Self {
+            arch,
+            layers,
+            ple,
+            head,
+            output,
+            ring,
+            metrics: vec![],
+            prefetch: false,
+        })
+    }
+    pub fn archive(&self) -> &Archive {
+        &self.arch
+    }
+    pub fn step(&mut self, seq: &mut Sequence, id: u32, logits: bool) -> Result<Vec<f32>> {
+        self.trace_step(seq, id, logits, |_, _| {})
+    }
+    /// The observer runs synchronously and borrows the current layer output.
+    /// If an I/O failure interrupts a step the recurrent state must be reset.
+    pub fn trace_step(
+        &mut self,
+        seq: &mut Sequence,
+        id: u32,
+        logits: bool,
+        mut observe: impl FnMut(usize, &[f32]),
+    ) -> Result<Vec<f32>> {
+        ensure!(seq.pos() < seq.capacity(), "context limit reached");
+        let mut x = vec![0.; 2048];
+        let name = "token_embd.weight";
+        self.arch
+            .tensor(name)?
+            .kind
+            .decode(&self.arch.row(name, id as usize)?, &mut x)?;
+        let mut h = x.repeat(4);
+        self.metrics.clear();
+        for (i, l) in self.layers.iter().enumerate() {
+            let start = Instant::now();
+            let mut metrics = LayerMetrics {
+                layer: i,
+                ..Default::default()
+            };
+            if i == 1 {
+                let emb = self.ple.rows(seq.tokens(), id)?;
+                self.ple.forward(&mut h, seq, &emb);
+            }
+            let (mixed, inject) = l.attn_mix.mix(&h);
+            let y = match &l.attn {
+                Attention::Delta(d) => d.forward(&mixed, seq, i - i / 4),
+                Attention::Sparse(a) => a.forward(&mixed, seq, i / 4)?,
+            };
+            combine(&mut h, &y, &inject);
+            let (input, inject) = l.ffn_mix.mix(&h);
+            let next = if self.prefetch {
+                self.layers.get(i + 1).map(|l| &l.moe)
+            } else {
+                None
+            };
+            let y = l.moe.forward(&input, &mut self.ring, next, &mut metrics)?;
+            combine(&mut h, &y, &inject);
+            metrics.total_us = start.elapsed().as_micros() as u64;
+            self.metrics.push(metrics);
+            observe(i, &h);
+        }
+        seq.commit_token(id)?;
+        Ok(if logits {
+            self.output.mv(&self.head.mix(&h).0)
+        } else {
+            vec![]
+        })
+    }
+}
+pub fn greedy(logits: &[f32]) -> Result<u32> {
+    ensure!(
+        !logits.is_empty() && logits.iter().all(|l| l.is_finite()),
+        "non-finite or missing logits"
+    );
+    let mut best = 0;
+    for i in 1..logits.len() {
+        if logits[i] > logits[best] {
+            best = i;
+        }
+    }
+    Ok(best as u32)
+}
+pub fn cosine(x: &[f32], y: &[f32]) -> Result<f64> {
+    ensure!(x.len() == y.len() && !x.is_empty(), "length mismatch");
+    let (mut xx, mut yy, mut xy) = (0., 0., 0.);
+    for (&x, &y) in x.iter().zip(y) {
+        let (x, y) = (x as f64, y as f64);
+        xx += x * x;
+        yy += y * y;
+        xy += x * y;
+    }
+    ensure!(xx > 0. && yy > 0. && xy.is_finite(), "invalid vectors");
+    Ok(xy / (xx * yy).sqrt())
+}

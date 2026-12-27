@@ -2,6 +2,27 @@
 use anyhow::{Result, bail, ensure};
 mod decode;
 pub use decode::Input;
+/// Q4_0 stores two signed nibbles offset by eight and one FP16 scale per 32 values.
+pub fn encode_q4(x: &[f32], out: &mut [u8]) -> Result<()> {
+    ensure!(
+        Kind::Q4_0.bytes(x.len())? == out.len(),
+        "invalid Q4 page length"
+    );
+    for (xs, block) in x.chunks_exact(32).zip(out.chunks_exact_mut(18)) {
+        let peak = xs
+            .iter()
+            .copied()
+            .fold(0f32, |a, b| if b.abs() > a.abs() { b } else { a });
+        let d = peak / (-8.0);
+        let inv = if d != 0.0 { d.recip() } else { 0.0 };
+        block[..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        let q = |v: f32| ((v * inv + 8.5) as u8).min(15);
+        for i in 0..16 {
+            block[2 + i] = q(xs[i]) | (q(xs[i + 16]) << 4);
+        }
+    }
+    Ok(())
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Kind {

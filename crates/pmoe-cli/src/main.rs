@@ -1,5 +1,6 @@
 use anyhow::{Result, bail, ensure};
 use pmoe_format::{Archive, pack, verify};
+mod bench;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let get = |i: usize| -> Result<&str> {
@@ -9,6 +10,27 @@ fn main() -> Result<()> {
             .as_str())
     };
     match get(0)? {
+        "metadata" => {
+            let model = Archive::open(get(1)?)?;
+            for (k, v) in model.meta {
+                if (!k.starts_with("tokenizer.") || k.ends_with("_id"))
+                    && !matches!(v, pmoe_format::Value::Strings(_))
+                {
+                    println!("{k} = {v:?}");
+                }
+            }
+        }
+        "validate" | "bench" => {
+            if get(0)? == "validate"
+                && let Some(case) = args.get(5)
+            {
+                ensure!(
+                    matches!(case.as_str(), "code" | "text" | "agent"),
+                    "unknown case"
+                );
+            }
+            bench::run(&args, get(0)? == "validate")?;
+        }
         "inspect" => {
             let m = Archive::open(get(1)?)?;
             println!(
@@ -57,7 +79,7 @@ fn main() -> Result<()> {
             );
             std::fs::remove_file(path)?;
         }
-        _ => bail!("expected inspect, pack, verify, compare or retire-source"),
+        _ => bail!("expected inspect, pack, verify, compare, retire-source, validate or bench"),
     }
     Ok(())
 }

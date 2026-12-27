@@ -1,0 +1,173 @@
+use crate::math::*;
+use anyhow::{Result, ensure};
+use pmoe_format::Archive;
+use pmoe_memory::Sequence;
+use rayon::prelude::*;
+
+pub struct Delta {
+    qkvz: Matrix,
+    ba: Matrix,
+    output: Matrix,
+    a: Vec<f32>,
+    dt: Vec<f32>,
+    conv: Vec<f32>,
+    gamma: Vec<f32>,
+}
+impl Delta {
+    pub fn load(m: &Archive, i: usize) -> Result<Self> {
+        let path = |s: &str| format!("blk.{i}.{s}");
+        Ok(Self {
+            qkvz: Matrix::load(m, &path("attn_qkv_gate.weight"), 2048, 12288)?,
+            ba: Matrix::load(m, &path("ssm_beta_alpha.weight"), 2048, 64)?,
+            output: Matrix::load(m, &path("ssm_out.weight"), 4096, 2048)?,
+            a: vector(m, &path("ssm_a"), 32)?,
+            dt: vector(m, &path("ssm_dt.bias"), 32)?,
+            conv: vector(m, &path("ssm_conv1d.weight"), 4 * 8192)?,
+            gamma: vector(m, &path("ssm_norm.weight"), 128)?,
+        })
+    }
+    pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Vec<f32> {
+        let (state, hist) = seq.delta(slot);
+        let mut z = self.qkvz.mv(x);
+        let ba = self.ba.mv(x);
+        let (qkv, z) = z.split_at_mut(8192);
+        conv(qkv, hist, &self.conv, 1);
+        let (qk, v) = qkv.split_at_mut(4096);
+        for h in qk.chunks_exact_mut(128) {
+            let s = ((h.iter().map(|a| (a * a) as f64).sum::<f64>() as f32 + 1e-6) / 128.)
+                .sqrt()
+                .recip();
+            h.iter_mut()
+                .for_each(|x| *x = (*x * s) * 128f32.sqrt().recip());
+        }
+        let (q, k) = qk.split_at(2048);
+        let mut result = vec![0.; 4096];
+        state
+            .par_chunks_exact_mut(128 * 128)
+            .zip(result.par_chunks_exact_mut(128))
+            .enumerate()
+            .for_each(|(h, (s, out))| {
+                let at = (h % 16) * 128;
+                let (q, k) = (&q[at..at + 128], &k[at..at + 128]);
+                let beta = sigmoid(ba[h]);
+                let alpha = ba[h + 32] + self.dt[h];
+                let softplus = if alpha > 20. {
+                    alpha
+                } else {
+                    alpha.exp().ln_1p()
+                };
+                let decay = (self.a[h] * softplus).exp();
+                for (j, row) in s.chunks_exact_mut(128).enumerate() {
+                    for a in &mut *row {
+                        *a *= decay;
+                    }
+                    let d = beta * (v[128 * h + j] - dot(row, k));
+                    for (a, b) in row.iter_mut().zip(k) {
+                        *a += d * b;
+                    }
+                    out[j] = dot(row, q) * 128f32.sqrt().recip();
+                }
+                norm(out, &self.gamma);
+                for j in 0..128 {
+                    out[j] *= sigmoid(z[128 * h + j]);
+                }
+            });
+        self.output.mv(&result)
+    }
+}
+pub struct Ple {
+    table: Archive,
+    multipliers: [u64; 3],
+    sizes: [u64; 16],
+    offsets: [u64; 16],
+    eos: u32,
+    key: Matrix,
+    value: Matrix,
+    norm_k: Vec<f32>,
+    norm_q: Vec<f32>,
+    norm_c: Vec<f32>,
+    conv: Vec<f32>,
+}
+impl Ple {
+    pub fn load(a: &Archive, table: Archive) -> Result<Self> {
+        let t = table.tensor("per_layer_token_embd.weight")?;
+        ensure!(
+            t.dims[0] == 128 && t.planes() == 1 && table.int("split.no")? == 1,
+            "expected PLE continuation shard"
+        );
+        fn array<const N: usize>(a: &Archive, key: &str) -> Result<[u64; N]> {
+            let v = a.ints(&format!("qwen4exp.ple.{key}"))?;
+            ensure!(v.len() == N, "incorrect PLE {key}");
+            Ok(std::array::from_fn(|i| v[i] as u64))
+        }
+        let sizes = array::<16>(a, "head_vocab_sizes")?;
+        let offsets = array::<16>(a, "head_offsets")?;
+        for (s, o) in sizes.iter().zip(offsets) {
+            ensure!(
+                *s > 0 && o.checked_add(*s).is_some_and(|end| end <= t.rows() as u64),
+                "invalid PLE table"
+            );
+        }
+        Ok(Self {
+            table,
+            multipliers: array(a, "layer_multipliers")?,
+            sizes,
+            offsets,
+            eos: a.int("qwen4exp.ple.eos_token_id")?.try_into()?,
+            key: Matrix::load(a, "blk.1.ple_key.weight", 2048, 8192)?,
+            value: Matrix::load(a, "blk.1.ple_value.weight", 2048, 2048)?,
+            norm_k: vector(a, "blk.1.ple_norm_key.weight", 8192)?,
+            norm_q: vector(a, "blk.1.ple_norm_query.weight", 8192)?,
+            norm_c: vector(a, "blk.1.ple_norm_conv.weight", 8192)?,
+            conv: vector(a, "blk.1.ple_conv1d.weight", 32768)?,
+        })
+    }
+    pub fn rows(&self, history: &[u32], id: u32) -> Result<Vec<f32>> {
+        let mut ids = history.iter().rev();
+        let prev = ids.next().copied().unwrap_or(self.eos);
+        let older = if prev == self.eos {
+            self.eos
+        } else {
+            ids.next().copied().unwrap_or(self.eos)
+        };
+        let [a, b, c] = self.multipliers;
+        let h2 = a.wrapping_mul(id.into()) ^ b.wrapping_mul(prev.into());
+        let h3 = h2 ^ c.wrapping_mul(older.into());
+        let mut emb = vec![0.; 2048];
+        let name = "per_layer_token_embd.weight";
+        let kind = self.table.tensor(name)?.kind;
+        emb.par_chunks_exact_mut(128)
+            .enumerate()
+            .try_for_each(|(i, dst)| {
+                let code = if i < 8 { h2 } else { h3 };
+                let row = self.offsets[i] + code % self.sizes[i];
+                kind.decode(&self.table.row(name, row as usize)?, dst)
+            })?;
+        Ok(emb)
+    }
+    pub fn forward(&self, h: &mut [f32], seq: &mut Sequence, emb: &[f32]) {
+        let mut k = self.key.mv(emb);
+        let value = self.value.mv(emb);
+        let mut q = h.to_vec();
+        let mut gated = Vec::with_capacity(8192);
+        let mut y = Vec::with_capacity(8192);
+        for j in 0..4 {
+            let r = j * 2048..(j + 1) * 2048;
+            norm(&mut k[r.clone()], &self.norm_k[r.clone()]);
+            norm(&mut q[r.clone()], &self.norm_q[r.clone()]);
+            let s = dot(&k[r.clone()], &q[r.clone()]) * 2048f32.sqrt().recip();
+            let g = sigmoid(if s == 0. {
+                0.
+            } else {
+                s.signum() * s.abs().max(1e-6).sqrt()
+            });
+            gated.extend(value.iter().map(|v| v * g));
+            y.extend_from_slice(&gated[r.clone()]);
+            norm(&mut y[r.clone()], &self.norm_c[r]);
+        }
+        conv(&mut y, seq.ple(), &self.conv, 3);
+        for i in 0..8192 {
+            h[i] += gated[i] + y[i];
+        }
+    }
+}

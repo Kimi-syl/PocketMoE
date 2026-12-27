@@ -8,6 +8,7 @@
 #include <set>
 #include <vector>
 #include <cstring>
+#include <chrono>
 namespace fs=std::filesystem;
 static fs::path out;
 
@@ -95,6 +96,8 @@ int main(int argc,char **argv) try {
         }
     };
     std::ofstream tokens(out/"tokens.txt");
+    std::ofstream timing(out/"timing.jsonl");
+    using Clock = std::chrono::steady_clock;
     for(int turn=0;turn<(argc==6?2:1);++turn){
         auto text=read_file(argv[turn?5:3]);
         std::vector<llama_token> ids(text.size()+256);
@@ -102,16 +105,28 @@ int main(int argc,char **argv) try {
         check(n>0,"tokenization failed");
         for(int i=0;i<n;++i)tokens<<ids[i]<<" ";
         tokens<<"\n";
+        const int prefix=pos;
+        auto start=Clock::now();
         eval(ids.data(),n);
+        llama_synchronize(c);
+        double prefill_s=std::chrono::duration<double>(Clock::now()-start).count(),decode_s=0;
         for(int step=0;step<steps;++step){
             auto logits=llama_get_logits_ith(c,-1);
             int nv=llama_vocab_n_tokens(vocab);
             llama_token token=int(std::max_element(logits,logits+nv)-logits);
             write_bytes(out/("logits-"+std::to_string(turn)+"-"+std::to_string(step)+".f32"),logits,nv*4);
             tokens<<token<<" ";
-            if(step+1<steps || (turn==0&&argc==6)) eval(&token,1);
+            if(step+1<steps || (turn==0&&argc==6)) {
+                start=Clock::now();
+                eval(&token,1);
+                llama_synchronize(c);
+                if(step+1<steps) decode_s+=std::chrono::duration<double>(Clock::now()-start).count();
+            }
         }
         tokens<<"\n";
+        timing<<"{\"capacity\":98304,\"prompt_tokens\":"<<n<<",\"prefix\":"<<prefix
+              <<",\"prefill_s\":"<<prefill_s<<",\"timed_decode_tokens\":"<<steps-1
+              <<",\"decode_s\":"<<decode_s<<"}\n";
     }
     llama_batch_ext_free(b);llama_free(c);llama_model_free(model);llama_backend_free();
 } catch(const std::exception& e) { std::cerr<<e.what()<<"\n";return 1; }

@@ -231,7 +231,7 @@ impl<'a> Input<'a> {
             let inv = if peak == 0. {
                 0.
             } else if n == 32 {
-                127. / peak.abs()
+                (peak.abs() / 127.).recip()
             } else {
                 -127. / peak
             };
@@ -243,9 +243,13 @@ impl<'a> Input<'a> {
                 inv.recip()
             };
             input.scales.push(d);
-            input
-                .quant
-                .extend(a.iter().map(|v| (v * inv).round_ties_even() as i8));
+            input.quant.extend(a.iter().map(|v| {
+                if n == 32 {
+                    (v * inv).round() as i8
+                } else {
+                    (v * inv).round_ties_even() as i8
+                }
+            }));
         }
         if matches!(kind, Q4K | Q5K) {
             input.sums = input
@@ -265,8 +269,8 @@ impl<'a> Input<'a> {
                 return row
                     .chunks_exact(4)
                     .zip(self.x)
-                    .map(|(w, x)| f32::from_le_bytes(w.try_into().unwrap()) * x)
-                    .sum();
+                    .map(|(w, x)| (f32::from_le_bytes(w.try_into().unwrap()) * x) as f64)
+                    .sum::<f64>() as f32;
             }
             F16 | BF16 => {
                 return row
@@ -279,29 +283,32 @@ impl<'a> Input<'a> {
                             bf16::from_bits(u16at(w, 0)).to_f32() * x
                         }
                     })
-                    .sum();
+                    .map(f64::from)
+                    .sum::<f64>() as f32;
             }
             _ => {}
         }
         let mut sum = 0.;
+        let mut lanes = [0f32; 8];
         for (i, b) in row.chunks_exact(n).enumerate() {
             let x = &self.quant[i * q..(i + 1) * q];
             let scale = self.scales[i];
             match k {
                 Q4K | Q5K => {
-                    let mut main = 0;
+                    let mut main = [0i32; 8];
                     let mut offset = 0;
                     for g in 0..8 {
                         let (s, m) = k_scales(b, g);
                         let v = k_values(k, b, g);
-                        let mut z = 0;
                         for j in 0..32 {
-                            z += v[j] as i32 * x[32 * g + j] as i32;
+                            main[j % 8] += s as i32 * v[j] as i32 * x[32 * g + j] as i32;
                         }
-                        main += s as i32 * z;
                         offset += m as i32 * self.sums[8 * i + g];
                     }
-                    sum += (fp(b, 0) * scale) * main as f32 - (fp(b, 2) * scale) * offset as f32;
+                    for j in 0..8 {
+                        lanes[j] += (fp(b, 0) * scale) * main[j] as f32;
+                    }
+                    sum -= (fp(b, 2) * scale) * offset as f32;
                 }
                 IQ1M | IQ2XXS | IQ2XS | IQ2S => {
                     let d = if k == IQ1M { iq1_scale(b) } else { fp(b, 0) };
@@ -323,7 +330,15 @@ impl<'a> Input<'a> {
                     }
                     sum += fp(b, 0) * scale * z as f32;
                 }
-                Q4_0 | IQ4NL => {
+                Q4_0 => {
+                    let mut z = 0i32;
+                    for j in 0..16 {
+                        z += ((b[j + 2] & 15) as i32 - 8) * x[j] as i32
+                            + ((b[j + 2] >> 4) as i32 - 8) * x[j + 16] as i32;
+                    }
+                    sum += z as f32 * fp(b, 0) * scale;
+                }
+                IQ4NL => {
                     let mut w = [0.; 32];
                     k.decode(b, &mut w).unwrap();
                     for j in 0..32 {
@@ -333,6 +348,6 @@ impl<'a> Input<'a> {
                 _ => unreachable!(),
             }
         }
-        sum
+        lanes.into_iter().fold(sum, |a, b| a + b)
     }
 }

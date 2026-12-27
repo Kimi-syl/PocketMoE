@@ -1,0 +1,156 @@
+use anyhow::{Result, ensure};
+use pmoe_format::{Archive, Tensor};
+use pmoe_quant::Input;
+use rayon::prelude::*;
+
+pub struct Matrix {
+    pub shape: Tensor,
+    pub data: Vec<u8>,
+}
+pub fn projection(t: &Tensor, data: &[u8], x: &[f32]) -> Vec<f32> {
+    assert_eq!(t.dims[0], x.len());
+    assert_eq!(t.plane_size(), data.len());
+    let input = Input::new(t.kind, x);
+    let stride = t.row_size();
+    if t.rows() < 64 {
+        data.chunks_exact(stride)
+            .map(|row| input.dot(row))
+            .collect()
+    } else {
+        data.par_chunks_exact(stride)
+            .with_min_len(32)
+            .map(|row| input.dot(row))
+            .collect()
+    }
+}
+impl Matrix {
+    pub fn load(a: &Archive, name: &str, cols: usize, rows: usize) -> Result<Self> {
+        let shape = a.tensor(name)?.clone();
+        ensure!(
+            shape.dims[0] == cols && shape.rows() == rows && shape.planes() == 1,
+            "wrong shape for {name}: {:?}",
+            shape.dims
+        );
+        let data = a.load(name)?;
+        Ok(Self { shape, data })
+    }
+    pub fn mv(&self, x: &[f32]) -> Vec<f32> {
+        projection(&self.shape, &self.data, x)
+    }
+}
+pub fn vector(a: &Archive, name: &str, n: usize) -> Result<Vec<f32>> {
+    let t = a.tensor(name)?;
+    ensure!(
+        t.dims.iter().product::<usize>() == n,
+        "wrong shape for {name}"
+    );
+    let mut dst = vec![0.; n];
+    t.kind.decode(&a.load(name)?, &mut dst)?;
+    Ok(dst)
+}
+pub fn dot(x: &[f32], y: &[f32]) -> f32 {
+    assert_eq!(x.len(), y.len());
+    x.iter().zip(y).map(|(a, b)| (a * b) as f64).sum::<f64>() as f32
+}
+pub fn sigmoid(x: f32) -> f32 {
+    1. / (1. + (-x).exp())
+}
+pub fn silu(x: f32) -> f32 {
+    x / (1. + (-x).exp())
+}
+pub fn norm(x: &mut [f32], w: &[f32]) {
+    assert_eq!(x.len(), w.len());
+    let mean = x.iter().map(|a| (a * a) as f64).sum::<f64>() / x.len() as f64;
+    let scale = (mean as f32 + 1e-6).sqrt().recip();
+    for (v, a) in x.iter_mut().zip(w) {
+        *v = (*v * scale) * a;
+    }
+}
+pub fn softmax(x: &mut [f32]) {
+    let peak = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0f64;
+    for val in &mut *x {
+        *val = (*val - peak).exp();
+        sum += *val as f64;
+    }
+    let scale = sum.recip() as f32;
+    for val in x {
+        *val *= scale;
+    }
+}
+pub fn top(scores: &[f32], count: usize) -> Vec<usize> {
+    let mut idx: Vec<_> = (0..scores.len()).collect();
+    let by_score = |&a: &usize, &b: &usize| scores[b].total_cmp(&scores[a]).then(a.cmp(&b));
+    if count < idx.len() {
+        idx.select_nth_unstable_by(count, by_score);
+        idx.truncate(count);
+    }
+    idx.sort_unstable_by(by_score);
+    idx
+}
+pub fn rotate(x: &mut [f32], pos: usize, dim: usize, base: f32) {
+    let stride = dim / 2;
+    let mut theta = pos as f32;
+    let ratio = base.powf(-2. / dim as f32);
+    for i in 0..stride {
+        let (s, c) = theta.sin_cos();
+        let (a, b) = (x[i], x[i + stride]);
+        x[i] = a * c - b * s;
+        x[i + stride] = a * s + b * c;
+        theta *= ratio;
+    }
+}
+pub fn hadamard(x: &mut [f32]) {
+    let n = x.len();
+    assert!(n.is_power_of_two() && n <= 256);
+    let scale = (n as f32).sqrt().recip();
+    for v in &mut *x {
+        *v *= scale;
+    }
+    let mut size = 1;
+    while size < n {
+        for row in x.chunks_exact_mut(size * 2) {
+            let (left, right) = row.split_at_mut(size);
+            for (a, b) in left.iter_mut().zip(right) {
+                (*a, *b) = (*a + *b, *a - *b);
+            }
+        }
+        size *= 2;
+    }
+}
+pub fn conv(x: &mut [f32], hist: &mut [f32], w: &[f32], dil: usize) {
+    let n = x.len();
+    assert_eq!(hist.len(), dil * 3 * n);
+    for i in 0..n {
+        let raw = x[i];
+        let mut value = 0.;
+        for j in 0..3 {
+            value += hist[j * dil * n + i] * w[4 * i + j];
+        }
+        x[i] = silu(value + raw * w[4 * i + 3]);
+        // Oldest sample has now been consumed. Rotate after replacing it.
+        hist[i] = raw;
+    }
+    hist.rotate_left(n);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rotation_is_orthogonal() {
+        let mut x: Vec<_> = (0..256).map(|i| (i % 29) as f32).collect();
+        let expected = x.clone();
+        hadamard(&mut x);
+        hadamard(&mut x);
+        assert_eq!(x, expected);
+    }
+    #[test]
+    fn conv_tracks_history() {
+        let mut hist = [0.; 9];
+        for i in 1..=12 {
+            let mut x = [i as f32];
+            conv(&mut x, &mut hist, &[1., 0., 0., 0.], 3);
+            assert_eq!(x[0], silu((i - 9).max(0) as f32));
+        }
+    }
+}

@@ -7,6 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 pmoe-quant.workspace = true
 blake3.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
