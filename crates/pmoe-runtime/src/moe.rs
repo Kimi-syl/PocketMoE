@@ -142,6 +142,7 @@ impl Moe {
         next: Option<&Self>,
         stats: &mut LayerMetrics,
     ) -> Result<Vec<f32>> {
+        ring.begin_layer(self.id);
         let mut logits = self.router.mv(x);
         softmax(&mut logits);
         let selected = top(&logits, 8);
@@ -154,6 +155,7 @@ impl Moe {
             .iter()
             .map(|&id| ring.request(Key(self.id, id)))
             .collect::<Result<Vec<_>>>()?;
+        stats.requests = leases.len() as u64;
         stats.cache_hits = leases.iter().filter(|l| l.hit).count();
         stats.prefetch_hits = leases.iter().filter(|l| l.predicted).count();
         if let Some(layer) = next {
@@ -195,5 +197,210 @@ impl Moe {
             *v += a;
         }
         Ok(y)
+    }
+    fn gpu_experts_batch(
+        &self,
+        leases: &[pmoe_cache::Lease],
+        pairs: &[(usize, usize)],
+        xs: &[Vec<f32>],
+    ) -> Result<(Vec<Vec<f32>>, u64)> {
+        use pmoe_metal::{Job, batch};
+        let guards = leases
+            .iter()
+            .map(|l| l.ready())
+            .collect::<Result<Vec<_>>>()?;
+        let read_us: u64 = guards.iter().map(|g| g.1.as_micros() as u64).sum();
+        let [gate, up, down] = &self.weights;
+        let mut hidden = Vec::with_capacity(pairs.len());
+        for chunk in pairs.chunks(8) {
+            let mut jobs = Vec::with_capacity(chunk.len() * 2);
+            for &(u, t) in chunk {
+                jobs.push(Job {
+                    buffer: guards[u].buffer(),
+                    offset: 0,
+                    kind: gate.kind,
+                    rows: gate.rows(),
+                    x: &xs[t],
+                });
+                jobs.push(Job {
+                    buffer: guards[u].buffer(),
+                    offset: gate.plane_size(),
+                    kind: up.kind,
+                    rows: up.rows(),
+                    x: &xs[t],
+                });
+            }
+            let mut projected = batch(&jobs)?.into_iter();
+            for _ in chunk {
+                hidden.push(swiglu(projected.next().unwrap(), projected.next().unwrap()));
+            }
+        }
+        let mut outputs = Vec::with_capacity(pairs.len());
+        for (chunk, h_chunk) in pairs.chunks(16).zip(hidden.chunks(16)) {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .zip(h_chunk)
+                .map(|(&(u, _), h)| Job {
+                    buffer: guards[u].buffer(),
+                    offset: gate.plane_size() + up.plane_size(),
+                    kind: down.kind,
+                    rows: down.rows(),
+                    x: h,
+                })
+                .collect();
+            outputs.extend(batch(&jobs)?);
+        }
+        Ok((outputs, read_us))
+    }
+    /// Evaluate a verify batch of `B` tokens together: deduplicate active experts,
+    /// enqueue all misses concurrently across the I/O pool, evaluate each unique
+    /// expert once across its requesting tokens, and sum in deterministic order.
+    pub fn forward_batch(
+        &self,
+        xs: &[Vec<f32>],
+        ring: &mut Ring,
+        next: Option<&Self>,
+        stats: &mut LayerMetrics,
+    ) -> Result<Vec<Vec<f32>>> {
+        let b = xs.len();
+        if b == 1 {
+            return Ok(vec![self.forward(&xs[0], ring, next, stats)?]);
+        }
+        ring.begin_layer(self.id);
+        let mut selected: Vec<Vec<usize>> = Vec::with_capacity(b);
+        let mut weights: Vec<Vec<f32>> = Vec::with_capacity(b);
+        // Map unique expert id -> index in `unique` and list of (token_idx, slot_pos 0..8).
+        let mut unique: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        for (t, x) in xs.iter().enumerate() {
+            let mut logits = self.router.mv(x);
+            softmax(&mut logits);
+            let sel = top(&logits, 8);
+            let mut w: Vec<_> = sel.iter().map(|&i| logits[i]).collect();
+            let sum = w.iter().map(|&v| v as f64).sum::<f64>() as f32;
+            for v in &mut w {
+                *v /= sum.max(6.1035156e-5);
+            }
+            for (slot_pos, &eid) in sel.iter().enumerate() {
+                if let Some((_, uses)) = unique.iter_mut().find(|(id, _)| *id == eid) {
+                    uses.push((t, slot_pos));
+                } else {
+                    unique.push((eid, vec![(t, slot_pos)]));
+                }
+            }
+            selected.push(sel);
+            weights.push(w);
+        }
+        let mut slot_outputs: Vec<[Option<Vec<f32>>; 8]> =
+            (0..b).map(|_| std::array::from_fn(|_| None)).collect();
+        let max_pin = ring.capacity().saturating_sub(8).max(8);
+        let mut shared_out: Option<Vec<Vec<f32>>> = None;
+        let run_shared = || -> Vec<Vec<f32>> {
+            let [g, u, d] = &self.shared;
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let gs = g.mv_batch(&refs);
+            let us = u.mv_batch(&refs);
+            let hs: Vec<Vec<f32>> = gs.into_iter().zip(us).map(|(a, b)| swiglu(a, b)).collect();
+            let h_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
+            let mut outs = d.mv_batch(&h_refs);
+            for (out, x) in outs.iter_mut().zip(xs) {
+                let alpha = sigmoid(self.shared_gate.mv(x)[0]);
+                out.iter_mut().for_each(|v| *v *= alpha);
+            }
+            outs
+        };
+        let use_metal =
+            pmoe_metal::active() && self.weights.iter().all(|t| pmoe_metal::supported(t.kind));
+        for (chunk_idx, chunk) in unique.chunks(max_pin).enumerate() {
+            let leases = chunk
+                .iter()
+                .map(|&(eid, _)| ring.request(Key(self.id, eid)))
+                .collect::<Result<Vec<_>>>()?;
+            stats.requests += leases.len() as u64;
+            stats.cache_hits += leases.iter().filter(|l| l.hit).count();
+            stats.prefetch_hits += leases.iter().filter(|l| l.predicted).count();
+            if chunk_idx == 0
+                && let Some(layer) = next
+            {
+                let mut seen = [false; 256];
+                let mut prefetched_count = 0usize;
+                for x in xs {
+                    for id in top(&layer.router.mv(x), 8) {
+                        if !seen[id] && prefetched_count < 16 {
+                            seen[id] = true;
+                            if ring.prefetch(Key(layer.id, id))? {
+                                stats.prefetched += 1;
+                                prefetched_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let compute_routed = || -> Result<(Vec<(usize, usize, Vec<f32>)>, u64)> {
+                if use_metal {
+                    let mut pairs = Vec::new();
+                    let mut targets = Vec::new();
+                    for (u_idx, (_, uses)) in chunk.iter().enumerate() {
+                        for &(t, slot_pos) in uses {
+                            pairs.push((u_idx, t));
+                            targets.push((t, slot_pos));
+                        }
+                    }
+                    let (outs, read_us) = self.gpu_experts_batch(&leases, &pairs, xs)?;
+                    let mapped = targets
+                        .into_iter()
+                        .zip(outs)
+                        .map(|((t, slot_pos), v)| (t, slot_pos, v))
+                        .collect();
+                    return Ok((mapped, read_us));
+                }
+                let per_expert: Vec<(Vec<(usize, usize, Vec<f32>)>, u64)> = leases
+                    .par_iter()
+                    .zip(chunk.par_iter())
+                    .map(|(lease, (_, uses))| -> Result<_> {
+                        let (vals, io) = lease.read(|bytes| {
+                            uses.iter()
+                                .map(|&(t, slot_pos)| (t, slot_pos, self.expert(&xs[t], bytes)))
+                                .collect::<Vec<_>>()
+                        })?;
+                        Ok((vals, io.as_micros() as u64))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut read_us = 0u64;
+                let mut flat = Vec::new();
+                for (vals, us) in per_expert {
+                    read_us += us;
+                    flat.extend(vals);
+                }
+                Ok((flat, read_us))
+            };
+            let routed = if chunk_idx == 0 {
+                let (r, s) = rayon::join(compute_routed, run_shared);
+                shared_out = Some(s);
+                r?
+            } else {
+                compute_routed()?
+            };
+            stats.read_us += routed.1;
+            for (t, slot_pos, vals) in routed.0 {
+                slot_outputs[t][slot_pos] = Some(vals);
+            }
+        }
+        let shared = shared_out.unwrap_or_else(run_shared);
+        let mut ys = Vec::with_capacity(b);
+        for ((slots, w), sh) in slot_outputs.into_iter().zip(weights).zip(shared) {
+            let mut y = vec![0.; 2048];
+            for (opt, weight) in slots.into_iter().zip(w) {
+                let values = opt.expect("missing expert output");
+                for (v, a) in y.iter_mut().zip(values) {
+                    *v += a * weight;
+                }
+            }
+            for (v, a) in y.iter_mut().zip(sh) {
+                *v += a;
+            }
+            ys.push(y);
+        }
+        let _ = selected;
+        Ok(ys)
     }
 }

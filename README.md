@@ -19,12 +19,12 @@ target/release/pmoe bench ./model.pmoe "$PLE" validation/code.txt 16 98304
 
 The first model argument to `bench` accepts the direct first GGUF shard or its packed file. Packing preserves the original quant blocks and lays out each expert's gate, up, and down projections together at a 4096-byte boundary. It creates a new file and verifies the result. It never packs shard two. The optional `retire-source` command requires an explicit deletion flag and a complete source comparison. Keep both originals until you have tested your deployment.
 
-The CLI measures prefill separately. The first output is available from the last prefill projection, so 16 generated tokens correspond to 15 timed decode calls. Set `PMOE_PREFETCH=1` to measure speculative next-layer router reads. DFlash2 is available through the session and C APIs. Its CPU verifier checks speculative tokens sequentially.
+The CLI measures prefill separately using 8-token batched passes. The first output is available from the last prefill projection, so 16 generated tokens correspond to 15 timed decode calls. Set `PMOE_PREFETCH=1` to measure speculative next-layer router reads. DFlash2 is available through the session and C APIs with batched verification across anchor and draft tokens, deduplicated per-layer expert I/O, lazy LM-head scoring, and bit-exact recurrent/KV rollback on rejection.
 
 ## Architecture
 
 - Each of 40 target layers maintains four residual streams. The CPU path implements PLE, 30 gated DeltaNet layers, 10 QSA layers with four-token index pools, top-eight routed experts and a shared expert.
-- Positional reads feed a bounded expert ring. The GPU path uses shared Metal buffers. The first shard can be cached without mapping the full model. PLE embeddings stay on disk.
+- Positional reads feed a bounded expert ring with per-layer working-set-adaptive residency (ghost frequency + recency blending) so small budgets retain hot experts per layer without loop thrashing. The GPU path uses shared Metal buffers. The first shard can be cached without mapping the full model. PLE embeddings stay on disk.
 - KV and indexer pages are allocated in 64-token increments. At 98,304 tokens they occupy 675 MiB, plus about 63 MiB of recurrent state. The optional DFlash2 model, dense matrices, allocator overhead and expert slots require additional memory.
 - Sessions reuse append-only prefixes. A changed prompt can reuse a compatible saved prefix. Other edits require replay because recurrent state cannot be truncated like KV. Chat compaction retains the system instructions and newest exchanges. Callers can disable compaction and handle overflow themselves.
 - Saving writes newly dirty pages, then atomically publishes a manifest with the complete FP32 recurrent state. Restoring starts with a cold draft history. Checkpoints contain prompt tokens and model state in plaintext. Use one private app directory per session and one writer per directory.

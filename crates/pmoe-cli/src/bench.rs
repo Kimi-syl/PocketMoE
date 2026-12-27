@@ -92,9 +92,12 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
             let prefix = seq.pos();
             let start = Instant::now();
             let mut logits = vec![];
-            for (i, &id) in input.iter().enumerate() {
-                logits = m.step(&mut seq, id, i + 1 == input.len())?;
-                if (i + 1) % 128 == 0 {
+            for (idx, chunk) in input.chunks(8).enumerate() {
+                let hs = m.trace_batch(&mut seq, chunk, None, |_, _| {})?;
+                if (idx + 1) * 8 >= input.len() {
+                    logits = m.logits_for(hs.last().unwrap())?;
+                }
+                if seq.pos().is_multiple_of(128) {
                     eprintln!("PocketMoE depth {}", seq.pos());
                 }
             }

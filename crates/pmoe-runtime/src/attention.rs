@@ -36,8 +36,14 @@ impl Qsa {
             ikn: vector(m, &path("indexer.k_norm"), 128)?,
         })
     }
-    fn select(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Result<Vec<usize>> {
-        let count = seq.pos() + 1;
+    fn select_at(
+        &self,
+        x: &[f32],
+        seq: &mut Sequence,
+        slot: usize,
+        pos: usize,
+    ) -> Result<Vec<usize>> {
+        let count = pos + 1;
         let pools = count / 4;
         if count.is_multiple_of(4) {
             let mut row = [0.; 128];
@@ -48,7 +54,7 @@ impl Qsa {
             }
             norm(&mut row, &self.ikn);
             rope(&mut row, count - 4);
-            seq.store_pool(slot, &row)?;
+            seq.store_pool_at(slot, pos, &row)?;
         }
         // All complete pools fit until the 513th. The partial tail is always visible.
         // The query's own incomplete pool is traversed newest first. The
@@ -76,11 +82,17 @@ impl Qsa {
             .chain((4 * pools..count).rev())
             .collect())
     }
-    pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Result<Vec<f32>> {
-        let mut q = self.q.mv(x);
-        let mut k = self.k.mv(x);
-        let mut v = self.v.mv(x);
-        let pos = seq.pos();
+    fn attend_one(
+        &self,
+        x: &[f32],
+        mut q: Vec<f32>,
+        mut k: Vec<f32>,
+        mut v: Vec<f32>,
+        ik: &[f32],
+        seq: &mut Sequence,
+        slot: usize,
+        pos: usize,
+    ) -> Result<Vec<f32>> {
         for h in k.chunks_exact_mut(256) {
             norm(h, &self.kn);
             rope(h, pos);
@@ -89,8 +101,8 @@ impl Qsa {
         for h in v.chunks_exact_mut(64) {
             hadamard(h);
         }
-        seq.store(slot, &k, &v, &self.ik.mv(x))?;
-        let visible = self.select(x, seq, slot)?;
+        seq.store_at(slot, pos, &k, &v, ik)?;
+        let visible = self.select_at(x, seq, slot, pos)?;
         let mut y = vec![0.; 4096];
         y.par_chunks_exact_mut(256)
             .zip(q.par_chunks_exact_mut(512))
@@ -134,6 +146,34 @@ impl Qsa {
                     *a *= sigmoid(*b);
                 }
             });
+        Ok(y)
+    }
+    pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Result<Vec<f32>> {
+        let pos = seq.pos();
+        let q = self.q.mv(x);
+        let k = self.k.mv(x);
+        let v = self.v.mv(x);
+        let ik = self.ik.mv(x);
+        let y = self.attend_one(x, q, k, v, &ik, seq, slot, pos)?;
         Ok(self.out.mv(&y))
+    }
+    pub fn forward_batch(
+        &self,
+        xs: &[Vec<f32>],
+        seq: &mut Sequence,
+        slot: usize,
+        base_pos: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let qs = self.q.mv_batch(&refs);
+        let ks = self.k.mv_batch(&refs);
+        let vs = self.v.mv_batch(&refs);
+        let iks = self.ik.mv_batch(&refs);
+        let mut ys = Vec::with_capacity(xs.len());
+        for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
+            ys.push(self.attend_one(&xs[i], q, k, v, ik, seq, slot, base_pos + i)?);
+        }
+        let y_refs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
+        Ok(self.out.mv_batch(&y_refs))
     }
 }

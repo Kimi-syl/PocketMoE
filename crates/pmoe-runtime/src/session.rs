@@ -103,8 +103,26 @@ impl Session {
         self.invalid = false;
         Ok(())
     }
+    fn step_batch(&mut self, ids: &[u32], logits: bool) -> Result<()> {
+        if ids.len() == 1 {
+            return self.step(ids[0], logits);
+        }
+        self.invalid = true;
+        if let Some(d) = &mut self.draft {
+            d.target_batch(&mut self.model, &mut self.seq, ids, logits)?;
+        } else {
+            let hs = self
+                .model
+                .trace_batch(&mut self.seq, ids, None, |_, _| {})?;
+            if logits {
+                let scores = self.model.logits_for(hs.last().unwrap())?;
+                self.seq.next_greedy = Some(super::greedy(&scores)?);
+            }
+        }
+        self.invalid = false;
+        Ok(())
+    }
     /// Accept a complete token transcript. Only discard whole older exchanges,
-    /// preserving the initial system message and at least the latest user turn.
     /// Raw prompts without ChatML boundaries are never silently truncated.
     fn fit(&self, ids: &[u32], reserve: usize) -> Result<Vec<u32>> {
         let budget = self
@@ -180,14 +198,16 @@ impl Session {
             }
         }
         let prefix = self.seq.pos();
-        for (i, &id) in fitted.iter().enumerate().skip(prefix) {
+        let rest = &fitted[prefix..];
+        for (idx, chunk) in rest.chunks(8).enumerate() {
             if stop() {
                 if self.checkpoint.is_some() {
                     self.save()?;
                 }
                 break;
             }
-            self.step(id, i + 1 == fitted.len())?;
+            let is_last = (idx + 1) * 8 >= rest.len();
+            self.step_batch(chunk, is_last)?;
         }
         Ok(Turn {
             prefix,

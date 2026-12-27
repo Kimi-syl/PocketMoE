@@ -31,18 +31,51 @@ fn dflash_and_resume() -> Result<()> {
     ck.save(&mut seq, 5)?;
     let (mut reference, epoch) = ck.restore()?;
     assert_eq!(epoch, 5);
-    let guesses = draft.propose(&model, first, 3)?;
-    model.prefetch = true;
-    let (verified, next) = draft.verify(&mut model, &mut seq, first, 4, tok.eos)?;
-    model.prefetch = false;
     let mut current = first;
-    for &id in &verified {
-        assert_eq!(current, id);
-        current = greedy(&model.step(&mut reference, id, true)?)?;
+    let mut all_verified = Vec::new();
+    model.prefetch = true;
+    // Run 3 consecutive batched verify rounds to exercise both acceptance and
+    // rollback paths and verify bit-exact parity on subsequent tokens.
+    let mut remaining = 10usize;
+    for _ in 0..3 {
+        if remaining == 0 {
+            break;
+        }
+        let n = 3.min(remaining.saturating_sub(1));
+        let guesses = if n > 0 {
+            draft.propose(&model, current, n)?
+        } else {
+            vec![]
+        };
+        let (verified, next) = draft.verify(&mut model, &mut seq, current, remaining, tok.eos)?;
+        println!("round anchor={current} guesses={guesses:?} confirmed={verified:?} next={next}");
+        remaining -= verified.len();
+        all_verified.extend_from_slice(&verified);
+        current = next;
+        if current == tok.eos {
+            break;
+        }
     }
-    assert_eq!(next, current);
+    model.prefetch = false;
+    let mut expected_next = first;
+    for &id in &all_verified {
+        assert_eq!(
+            expected_next, id,
+            "batched DFlash2 diverged from sequential target"
+        );
+        expected_next = greedy(&model.step(&mut reference, id, true)?)?;
+    }
+    assert_eq!(current, expected_next, "post-rollback next token diverged");
     assert_eq!(seq.tokens(), reference.tokens());
-    assert_eq!(draft.policy.accepted + 1, verified.len());
-    println!("anchor {first} guesses {guesses:?} confirmed {verified:?} next {next}");
+    // Also verify post-rollback continuation (1 more token) matches bit-exactly!
+    let a_logits = model.step(&mut seq, current, true)?;
+    let b_logits = model.step(&mut reference, current, true)?;
+    assert_eq!(a_logits, b_logits, "post-rollback logits are not bit-exact");
+    println!(
+        "batched DFlash2 passed: {} confirmed tokens, {} accepted/{} proposed, post-rollback logits bit-exact",
+        all_verified.len(),
+        draft.policy.accepted,
+        draft.policy.proposed
+    );
     Ok(())
 }

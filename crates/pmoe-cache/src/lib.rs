@@ -59,12 +59,18 @@ impl Lease {
     }
 }
 type Job = (Key, Arc<Slot>);
+const GHOST_WINDOW: u64 = 64;
 pub struct Ring {
     sender: Option<mpsc::SyncSender<Job>>,
     workers: Vec<thread::JoinHandle<()>>,
     capacity: usize,
     stride: usize,
     entries: HashMap<Key, Entry>,
+    layer_counts: Vec<usize>,
+    layer_steps: Vec<u64>,
+    ghost_step: Vec<Vec<u64>>,
+    ghost_hits: Vec<Vec<u16>>,
+    layer_recent: Vec<usize>,
     tick: u64,
     planes: Arc<Vec<[Tensor; 3]>>,
     packed: bool,
@@ -132,12 +138,19 @@ impl Ring {
                     })?,
             );
         }
+        let ghost_step = planes.iter().map(|p| vec![0u64; p[0].planes()]).collect();
+        let ghost_hits = planes.iter().map(|p| vec![0u16; p[0].planes()]).collect();
         Ok(Self {
             sender: Some(sender),
             workers,
             capacity,
             stride,
             entries: HashMap::new(),
+            layer_counts: vec![0; layers],
+            layer_steps: vec![0; layers],
+            ghost_step,
+            ghost_hits,
+            layer_recent: vec![0; layers],
             tick: 0,
             planes,
             packed,
@@ -152,6 +165,25 @@ impl Ring {
     pub fn is_packed(&self) -> bool {
         self.packed
     }
+    /// Advance a layer's step counter and refresh its 64-step active working-set
+    /// estimate so eviction adapts smoothly between compact decode and agent phase shifts.
+    pub fn begin_layer(&mut self, layer: usize) {
+        if layer >= self.layer_steps.len() {
+            return;
+        }
+        let step = self.layer_steps[layer] + 1;
+        self.layer_steps[layer] = step;
+        if step.is_multiple_of(GHOST_WINDOW) {
+            for h in &mut self.ghost_hits[layer] {
+                *h >>= 1;
+            }
+        }
+        let cutoff = step.saturating_sub(GHOST_WINDOW);
+        self.layer_recent[layer] = self.ghost_step[layer]
+            .iter()
+            .filter(|&&s| s > cutoff)
+            .count();
+    }
     pub fn request(&mut self, key: Key) -> Result<Lease> {
         self.schedule(key, false)?
             .context("all expert slots are pinned")
@@ -162,10 +194,64 @@ impl Ring {
         }
         Ok(self.schedule(key, true)?.is_some())
     }
+    fn eviction_score(&self, key: Key, e: &Entry, quota: usize) -> u64 {
+        if e.predicted {
+            return e.referenced.saturating_sub(self.capacity as u64);
+        }
+        let recent = self.layer_recent[key.0];
+        let low = quota.saturating_add(24);
+        let high = quota.saturating_add(80);
+        // Compact working set -> keep frequent hot experts; phase shift -> pure recency.
+        let freq_scale = if recent <= low {
+            16u64
+        } else if recent >= high {
+            0u64
+        } else {
+            16 * (high - recent) as u64 / (high - low) as u64
+        };
+        let freq = self.ghost_hits[key.0][key.1].max(e.uses as u16).min(16) as u64;
+        // Scale bonus above one full token sweep (~layers * 8 ticks) so hot experts
+        // survive loop wrap-around even when capacity < layers * 8.
+        let sweep = (self.capacity.max(self.layer_counts.len() * 8)) as u64;
+        let bonus = (sweep * freq * freq_scale) / (4 * 16);
+        e.referenced.saturating_add(bonus)
+    }
+    fn pick_victim(&self, target_layer: usize) -> Option<Key> {
+        let layers = self.layer_counts.len().max(1);
+        let quota = (self.capacity / layers).max(1);
+        let mut over_quota: Option<(Key, u64)> = None;
+        let mut same_layer: Option<(Key, u64)> = None;
+        let mut any_layer: Option<(Key, u64)> = None;
+        for (&k, e) in &self.entries {
+            if Arc::strong_count(&e.slot) != 1 {
+                continue;
+            }
+            let score = self.eviction_score(k, e, quota);
+            let update = |best: &mut Option<(Key, u64)>| {
+                if best.is_none_or(|(_, s)| score < s) {
+                    *best = Some((k, score));
+                }
+            };
+            if self.layer_counts[k.0] > quota {
+                update(&mut over_quota);
+            }
+            if k.0 == target_layer {
+                update(&mut same_layer);
+            }
+            update(&mut any_layer);
+        }
+        over_quota.or(same_layer).or(any_layer).map(|(k, _)| k)
+    }
     fn schedule(&mut self, key: Key, predict: bool) -> Result<Option<Lease>> {
         let p = self.planes.get(key.0).context("invalid layer")?;
         ensure!(key.1 < p[0].planes(), "invalid expert");
         self.tick += 1;
+        if !predict {
+            let step = self.layer_steps[key.0].max(1);
+            self.ghost_step[key.0][key.1] = step;
+            let h = &mut self.ghost_hits[key.0][key.1];
+            *h = h.saturating_add(1).min(32);
+        }
         if let Some(e) = self.entries.get_mut(&key) {
             let predicted = e.predicted;
             e.referenced = self.tick;
@@ -179,24 +265,11 @@ impl Ring {
         }
         let size = p.iter().map(Tensor::plane_size).sum();
         let mut bytes = if self.entries.len() == self.capacity {
-            // Penalize speculative entries and give frequently used experts a
-            // bounded retention bonus. Only the ring owns an evictable slot.
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, e)| Arc::strong_count(&e.slot) == 1)
-                .min_by_key(|(_, e)| {
-                    e.referenced.saturating_add(if e.predicted {
-                        0
-                    } else {
-                        self.capacity as u64 * (1 + e.uses.min(4) as u64) / 4
-                    })
-                })
-                .map(|(k, _)| *k);
-            let Some(victim) = victim else {
+            let Some(victim) = self.pick_victim(key.0) else {
                 return Ok(None);
             };
             let old = self.entries.remove(&victim).unwrap();
+            self.layer_counts[victim.0] -= 1;
             Arc::try_unwrap(old.slot)
                 .ok()
                 .unwrap()
@@ -231,6 +304,7 @@ impl Ring {
                 uses: if predict { 0 } else { 1 },
             },
         );
+        self.layer_counts[key.0] += 1;
         Ok(Some(Lease {
             slot,
             hit: false,
@@ -249,6 +323,100 @@ impl Drop for Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn per_layer_eviction_prevents_loop_thrashing() {
+        // Simulate 4 layers x 8 experts/step = 32 requests/step with capacity = 24
+        // (6 slots/layer). Flat LRU would achieve 0% hits on repeated hot experts;
+        // per-layer residency retains each layer's 4 hot experts across tokens.
+        let capacity = 24usize;
+        let layers = 4usize;
+        let mut ring = Ring {
+            sender: None,
+            workers: vec![],
+            capacity,
+            stride: 64,
+            entries: HashMap::new(),
+            layer_counts: vec![0; layers],
+            layer_steps: vec![0; layers],
+            ghost_step: vec![vec![0; 256]; layers],
+            ghost_hits: vec![vec![0; 256]; layers],
+            layer_recent: vec![0; layers],
+            tick: 0,
+            planes: Arc::new(vec![]),
+            packed: false,
+        };
+        let make_slot = || {
+            Arc::new(Slot {
+                content: Mutex::new(Content {
+                    bytes: pmoe_metal::Buffer::new(64).unwrap(),
+                    ready: true,
+                    error: None,
+                    elapsed: Duration::ZERO,
+                }),
+                ready: Condvar::new(),
+            })
+        };
+        let mut hits = 0usize;
+        let mut reqs = 0usize;
+        for step in 0..10usize {
+            for layer in 0..layers {
+                ring.begin_layer(layer);
+                // 4 hot experts (0..4) + 4 cold rotating experts per layer.
+                let batch = [
+                    0,
+                    1,
+                    2,
+                    3,
+                    10 + (step * 4) % 40,
+                    11 + (step * 4) % 40,
+                    12 + (step * 4) % 40,
+                    13 + (step * 4) % 40,
+                ];
+                let mut pinned = Vec::new();
+                for eid in batch {
+                    let key = Key(layer, eid);
+                    ring.tick += 1;
+                    ring.ghost_step[layer][eid] = ring.layer_steps[layer];
+                    ring.ghost_hits[layer][eid] =
+                        ring.ghost_hits[layer][eid].saturating_add(1).min(32);
+                    if step >= 2 {
+                        reqs += 1;
+                    }
+                    if let Some(e) = ring.entries.get_mut(&key) {
+                        e.referenced = ring.tick;
+                        e.uses += 1;
+                        if step >= 2 {
+                            hits += 1;
+                        }
+                        pinned.push(e.slot.clone());
+                    } else {
+                        if ring.entries.len() == ring.capacity {
+                            let victim = ring.pick_victim(layer).expect("unpinned victim");
+                            ring.entries.remove(&victim);
+                            ring.layer_counts[victim.0] -= 1;
+                        }
+                        let slot = make_slot();
+                        pinned.push(slot.clone());
+                        ring.entries.insert(
+                            key,
+                            Entry {
+                                slot,
+                                referenced: ring.tick,
+                                predicted: false,
+                                uses: 1,
+                            },
+                        );
+                        ring.layer_counts[layer] += 1;
+                    }
+                }
+                drop(pinned);
+            }
+        }
+        assert!(
+            hits * 100 / reqs >= 45,
+            "expected >=45% hit rate on hot experts, got {hits}/{reqs}"
+        );
+    }
     #[test]
     #[ignore = "requires original and packed Qwen4"]
     fn pinned_prefetch() -> Result<()> {

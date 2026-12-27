@@ -15,8 +15,15 @@ use pmoe_cache::Ring;
 use pmoe_format::Archive;
 pub use pmoe_memory::{MAX_CTX, Sequence};
 pub use pmoe_metal::{activate as enable_metal, active as using_metal};
-use recurrent::{Delta, Ple};
+use recurrent::{Delta, DeltaReplay, Ple};
 use std::{path::Path, time::Instant};
+
+#[derive(Default)]
+pub struct BatchTrace {
+    state: Vec<f32>,
+    ple: Vec<Vec<f32>>,
+    delta: Vec<Vec<DeltaReplay>>,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct LayerMetrics {
@@ -167,7 +174,7 @@ impl Model {
                 metrics.free_bytes = unsafe { os_proc_available_memory() };
             }
             let total = &mut self.totals[i];
-            total.requests += 8;
+            total.requests += metrics.requests;
             total.free_bytes = metrics.free_bytes;
             total.total_us += metrics.total_us;
             total.read_us += metrics.read_us;
@@ -186,13 +193,159 @@ impl Model {
         if !logits {
             return Ok(vec![]);
         }
-        let scores = self.output.mv(&self.head.mix(&h).0);
+        let scores = self.logits_for(&h)?;
+        seq.next_greedy = Some(greedy(&scores)?);
+        Ok(scores)
+    }
+    pub fn logits_for(&self, h: &[f32]) -> Result<Vec<f32>> {
+        let failures = pmoe_metal::failures();
+        let scores = self.output.mv(&self.head.mix(h).0);
         ensure!(
             pmoe_metal::failures() == failures,
             "Metal output dispatch failed"
         );
-        seq.next_greedy = Some(greedy(&scores)?);
         Ok(scores)
+    }
+    /// Run a batch of tokens (`ids.len() >= 1`) through all 40 layers together,
+    /// deduplicating MoE expert reads per layer. When `trace` is `Some`, records
+    /// a minimal replay trace so rejected draft suffixes can be rolled back bit-exactly.
+    pub fn trace_batch(
+        &mut self,
+        seq: &mut Sequence,
+        ids: &[u32],
+        mut trace: Option<&mut BatchTrace>,
+        mut observe: impl FnMut(usize, &[Vec<f32>]),
+    ) -> Result<Vec<Vec<f32>>> {
+        let b = ids.len();
+        ensure!(
+            b > 0 && seq.pos() + b <= seq.capacity(),
+            "batch exceeds context limit"
+        );
+        let base_pos = seq.pos();
+        let save = b.saturating_sub(1);
+        if let Some(ref mut tr) = trace {
+            seq.snapshot_state(&mut tr.state);
+            if tr.ple.len() < save {
+                tr.ple.resize_with(save, Vec::new);
+            }
+            if tr.delta.len() < 30 {
+                tr.delta.resize_with(30, Vec::new);
+            }
+        }
+        let name = "token_embd.weight";
+        let emb_kind = self.arch.tensor(name)?.kind;
+        let mut hs = Vec::with_capacity(b);
+        for &id in ids {
+            let mut x = vec![0.; 2048];
+            emb_kind.decode(&self.arch.row(name, id as usize)?, &mut x)?;
+            hs.push(x.repeat(4));
+        }
+        self.metrics.clear();
+        let failures = pmoe_metal::failures();
+        for (i, l) in self.layers.iter().enumerate() {
+            let metal_start = pmoe_metal::gpu_ns();
+            let start = Instant::now();
+            let mut metrics = LayerMetrics {
+                layer: i,
+                ..Default::default()
+            };
+            if i == 1 {
+                for (t, h) in hs.iter_mut().enumerate() {
+                    let emb = self.ple.rows_for_batch(seq.tokens(), ids, t)?;
+                    let rec = trace
+                        .as_deref_mut()
+                        .and_then(|tr| (t < save).then(|| &mut tr.ple[t]));
+                    self.ple.forward_record(h, seq, &emb, rec);
+                }
+            }
+            let mut mixed = Vec::with_capacity(b);
+            let mut attn_injects = Vec::with_capacity(b);
+            for h in &hs {
+                let (m, inj) = l.attn_mix.mix(h);
+                mixed.push(m);
+                attn_injects.push(inj);
+            }
+            let attn_ys = match &l.attn {
+                Attention::Delta(d) => {
+                    let slot = i - i / 4;
+                    let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
+                    d.forward_batch(&mixed, seq, slot, rep)
+                }
+                Attention::Sparse(a) => a.forward_batch(&mixed, seq, i / 4, base_pos)?,
+            };
+            for ((h, y), inj) in hs.iter_mut().zip(&attn_ys).zip(&attn_injects) {
+                combine(h, y, inj);
+            }
+            let mut ffn_inputs = Vec::with_capacity(b);
+            let mut ffn_injects = Vec::with_capacity(b);
+            for h in &hs {
+                let (inp, inj) = l.ffn_mix.mix(h);
+                ffn_inputs.push(inp);
+                ffn_injects.push(inj);
+            }
+            let next = if self.prefetch {
+                self.layers.get(i + 1).map(|l| &l.moe)
+            } else {
+                None
+            };
+            let moe_ys = l
+                .moe
+                .forward_batch(&ffn_inputs, &mut self.ring, next, &mut metrics)?;
+            for ((h, y), inj) in hs.iter_mut().zip(&moe_ys).zip(&ffn_injects) {
+                combine(h, y, inj);
+            }
+            metrics.total_us = start.elapsed().as_micros() as u64;
+            metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
+            #[cfg(target_os = "ios")]
+            {
+                unsafe extern "C" {
+                    fn os_proc_available_memory() -> usize;
+                }
+                // SAFETY: Apple's process memory query has no arguments.
+                metrics.free_bytes = unsafe { os_proc_available_memory() };
+            }
+            let total = &mut self.totals[i];
+            total.requests += metrics.requests;
+            total.free_bytes = metrics.free_bytes;
+            total.total_us += metrics.total_us;
+            total.read_us += metrics.read_us;
+            total.metal_us += metrics.metal_us;
+            total.cache_hits += metrics.cache_hits;
+            total.prefetched += metrics.prefetched;
+            total.prefetch_hits += metrics.prefetch_hits;
+            self.metrics.push(metrics);
+            observe(i, &hs);
+        }
+        ensure!(
+            pmoe_metal::failures() == failures,
+            "Metal matrix dispatch failed"
+        );
+        seq.commit_tokens(ids)?;
+        Ok(hs)
+    }
+    /// Restore `seq` bit-exactly to `base_pos + accepted` after a verify batch of size `batch_len`.
+    pub fn rollback_batch(
+        &self,
+        seq: &mut Sequence,
+        base_pos: usize,
+        accepted: usize,
+        batch_len: usize,
+        trace: &BatchTrace,
+    ) {
+        assert!(accepted < batch_len);
+        seq.rollback(base_pos + accepted, base_pos + batch_len);
+        seq.restore_state(&trace.state);
+        for t in 0..accepted {
+            self.ple.replay(seq, &trace.ple[t]);
+        }
+        for (i, l) in self.layers.iter().enumerate() {
+            if let Attention::Delta(d) = &l.attn {
+                let slot = i - i / 4;
+                for t in 0..accepted {
+                    d.replay(seq, slot, &trace.delta[slot][t]);
+                }
+            }
+        }
     }
 }
 pub fn greedy(logits: &[f32]) -> Result<u32> {

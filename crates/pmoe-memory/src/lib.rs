@@ -80,6 +80,52 @@ impl Sequence {
         self.next_greedy = None;
         Ok(())
     }
+    pub fn commit_tokens(&mut self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let end = self.pos() + ids.len();
+        ensure!(
+            end <= self.capacity && (end - 1) / PAGE_TOKENS < self.pages.len(),
+            "missing current page"
+        );
+        self.tokens.extend_from_slice(ids);
+        self.next_greedy = None;
+        Ok(())
+    }
+    pub fn snapshot_state(&self, dst: &mut Vec<f32>) {
+        dst.clear();
+        dst.extend_from_slice(&self.state);
+    }
+    pub fn restore_state(&mut self, src: &[f32]) {
+        assert_eq!(src.len(), self.state.len());
+        self.state.copy_from_slice(src);
+    }
+    /// Roll back KV/indexer pages and token history from `written_end` to `new_pos`.
+    /// Callers must separately restore recurrent state to `new_pos`.
+    pub fn rollback(&mut self, new_pos: usize, written_end: usize) {
+        assert!(new_pos <= self.tokens.len() && new_pos <= written_end);
+        self.tokens.truncate(new_pos);
+        self.next_greedy = None;
+        let keep_pages = new_pos.div_ceil(PAGE_TOKENS);
+        self.pages.truncate(keep_pages);
+        self.dirty.truncate(keep_pages);
+        self.hashes.truncate(keep_pages);
+        if keep_pages > 0 {
+            let clear_end = written_end.min(keep_pages * PAGE_TOKENS);
+            if new_pos < clear_end {
+                let page_idx = keep_pages - 1;
+                let page = Arc::make_mut(&mut self.pages[page_idx]);
+                for layer in 0..10 {
+                    for t in new_pos..clear_end {
+                        let o = Self::offset(layer, t);
+                        page[o..o + ROW].fill(0);
+                    }
+                }
+                self.dirty[page_idx] = true;
+            }
+        }
+    }
     pub fn delta(&mut self, i: usize) -> (&mut [f32], &mut [f32]) {
         assert!(i < 30);
         let at = i * (DELTA + CONV);
@@ -93,10 +139,19 @@ impl Sequence {
         (layer * PAGE_TOKENS + t % PAGE_TOKENS) * ROW
     }
     pub fn store(&mut self, layer: usize, k: &[f32], v: &[f32], raw: &[f32]) -> Result<()> {
-        let pos = self.pos();
+        self.store_at(layer, self.pos(), k, v, raw)
+    }
+    pub fn store_at(
+        &mut self,
+        layer: usize,
+        pos: usize,
+        k: &[f32],
+        v: &[f32],
+        raw: &[f32],
+    ) -> Result<()> {
         ensure!(pos < self.capacity, "context full");
         let page = pos / PAGE_TOKENS;
-        if page == self.pages.len() {
+        while page >= self.pages.len() {
             self.pages.push(Arc::new(vec![0; PAGE]));
             self.dirty.push(true);
             self.hashes.push([0; 32]);
@@ -110,7 +165,9 @@ impl Sequence {
         Ok(())
     }
     pub fn store_pool(&mut self, layer: usize, x: &[f32]) -> Result<()> {
-        let pos = self.pos();
+        self.store_pool_at(layer, self.pos(), x)
+    }
+    pub fn store_pool_at(&mut self, layer: usize, pos: usize, x: &[f32]) -> Result<()> {
         ensure!(pos % 4 == 3, "incomplete pool");
         let page = pos / PAGE_TOKENS;
         let o = Self::offset(layer, pos) + 4 * HEAD + INDEX;
@@ -119,7 +176,7 @@ impl Sequence {
         encode_q4(x, &mut Arc::make_mut(&mut self.pages[page])[o..o + INDEX])
     }
     fn row(&self, layer: usize, t: usize) -> &[u8] {
-        assert!(t <= self.pos());
+        assert!(t / PAGE_TOKENS < self.pages.len());
         let o = Self::offset(layer, t);
         &self.pages[t / PAGE_TOKENS][o..o + ROW]
     }
@@ -153,6 +210,35 @@ mod tests {
         assert_eq!(seq.lcp(&[0, 1, 2, 8]), 3);
         assert_eq!(seq.append_suffix(&[0, 1, 2, 8]), None);
         assert_eq!(MAX_CTX / PAGE_TOKENS * PAGE, 675 << 20);
+        Ok(())
+    }
+    #[test]
+    fn rollback_restores_exact_pages() -> Result<()> {
+        let mut a = Sequence::new(512)?;
+        let mut b = Sequence::new(512)?;
+        for id in 0..66 {
+            a.store(0, &[1.; 512], &[2.; 512], &[id as f32; 128])?;
+            a.commit_token(id)?;
+            b.store_at(0, id as usize, &[1.; 512], &[2.; 512], &[id as f32; 128])?;
+            b.commit_token(id)?;
+        }
+        let mut snap = Vec::new();
+        b.snapshot_state(&mut snap);
+        // Simulate 4 speculative tokens where only 1 is accepted.
+        for offset in 0..4usize {
+            let pos = 66 + offset;
+            b.store_at(0, pos, &[3.; 512], &[4.; 512], &[pos as f32; 128])?;
+        }
+        b.commit_tokens(&[100, 101, 102, 103])?;
+        b.rollback(67, 70);
+        b.restore_state(&snap);
+        a.store(0, &[3.; 512], &[4.; 512], &[66.; 128])?;
+        a.commit_token(100)?;
+        assert_eq!(a.tokens(), b.tokens());
+        assert_eq!(a.pages.len(), b.pages.len());
+        for (pa, pb) in a.pages.iter().zip(&b.pages) {
+            assert_eq!(pa.as_slice(), pb.as_slice());
+        }
         Ok(())
     }
 }

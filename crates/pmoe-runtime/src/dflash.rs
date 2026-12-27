@@ -1,6 +1,6 @@
 //! Qwen4 DFlash2. Draft attention uses its own bounded 2048-token history.
 //! Only confirmed target tokens may update that history or the target state.
-use super::{Model, Sequence, greedy, math::*};
+use super::{BatchTrace, Model, Sequence, greedy, math::*};
 use anyhow::{Result, ensure};
 use pmoe_format::Archive;
 use rayon::prelude::*;
@@ -221,6 +221,7 @@ pub struct Draft {
     selector: Matrix,
     mask: u32,
     pos: usize,
+    trace: BatchTrace,
     pub policy: DraftPolicy,
 }
 fn lookup(t: &Matrix, id: u32) -> Result<Vec<f32>> {
@@ -271,6 +272,7 @@ impl Draft {
             prev: Matrix::load(&a, "selector_predecessor.weight", 256, 248320)?,
             next: Matrix::load(&a, "selector_successor.weight", 256, 248320)?,
             pos: 0,
+            trace: BatchTrace::default(),
             policy: DraftPolicy::default(),
         })
     }
@@ -298,15 +300,7 @@ impl Draft {
                 }
             }
         })?;
-        let mut encoded = self.encoder.mv(&features);
-        norm(&mut encoded, &self.enc_norm);
-        for block in &mut self.blocks {
-            if block.context.len() == SWA {
-                block.context.pop_front();
-            }
-            block.context.push_back(block.kv(&encoded, self.pos));
-        }
-        self.pos += 1;
+        self.push_features(&features);
         Ok(y)
     }
     pub fn propose(&self, m: &Model, anchor: u32, n: usize) -> Result<Vec<u32>> {
@@ -344,8 +338,55 @@ impl Draft {
         }
         Ok(result)
     }
-    /// Greedy CPU reference. Verify from the anchor and stop on the first
-    /// mismatch. The returned next anchor has not been consumed yet.
+    pub fn target_batch(
+        &mut self,
+        m: &mut Model,
+        seq: &mut Sequence,
+        ids: &[u32],
+        logits: bool,
+    ) -> Result<Vec<f32>> {
+        if ids.len() == 1 {
+            return self.target_step(m, seq, ids[0], logits);
+        }
+        if seq.pos() != self.pos {
+            self.reset(seq.pos());
+        }
+        let mut features: Vec<Vec<f32>> =
+            (0..ids.len()).map(|_| Vec::with_capacity(10240)).collect();
+        let hs = m.trace_batch(seq, ids, None, |i, batch_h| {
+            if TAPS.contains(&(i + 1)) {
+                for (feat, h) in features.iter_mut().zip(batch_h) {
+                    for j in 0..2048 {
+                        feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
+                    }
+                }
+            }
+        })?;
+        for feat in &features {
+            self.push_features(feat);
+        }
+        if !logits {
+            return Ok(vec![]);
+        }
+        let scores = m.logits_for(hs.last().unwrap())?;
+        seq.next_greedy = Some(greedy(&scores)?);
+        Ok(scores)
+    }
+    fn push_features(&mut self, features: &[f32]) {
+        let mut encoded = self.encoder.mv(features);
+        norm(&mut encoded, &self.enc_norm);
+        for block in &mut self.blocks {
+            if block.context.len() == SWA {
+                block.context.pop_front();
+            }
+            block.context.push_back(block.kv(&encoded, self.pos));
+        }
+        self.pos += 1;
+    }
+    /// Batched greedy verification: evaluate anchor + drafted tokens together
+    /// across all 40 layers (deduplicating expert I/O per layer), lazily score
+    /// LM-head logits until the first mismatch, and roll back rejected suffixes
+    /// bit-exactly before updating draft context with confirmed tokens only.
     pub fn verify(
         &mut self,
         m: &mut Model,
@@ -355,34 +396,58 @@ impl Draft {
         eos: u32,
     ) -> Result<(Vec<u32>, u32)> {
         ensure!(limit > 0 && seq.pos() < seq.capacity(), "no room to verify");
+        if seq.pos() != self.pos {
+            self.reset(seq.pos());
+        }
         let n = self
             .policy
             .length()
             .min(limit - 1)
             .min(seq.capacity() - seq.pos() - 1);
-        let guesses = if n == 0 {
-            vec![]
-        } else {
-            self.propose(m, anchor, n)?
-        };
-        let mut verified = vec![anchor];
-        let mut hits = 0;
-        let next = loop {
-            let id = *verified.last().unwrap();
-            let logits = self.target_step(m, seq, id, true)?;
-            hits += m.metrics.iter().map(|l| l.cache_hits).sum::<usize>();
-            let exact = greedy(&logits)?;
-            if exact == eos || guesses.get(verified.len() - 1) != Some(&exact) {
-                break exact;
+        if n == 0 {
+            let logits = self.target_step(m, seq, anchor, true)?;
+            let next = greedy(&logits)?;
+            return Ok((vec![anchor], next));
+        }
+        let guesses = self.propose(m, anchor, n)?;
+        let mut ids = Vec::with_capacity(1 + guesses.len());
+        ids.push(anchor);
+        ids.extend_from_slice(&guesses);
+        let b = ids.len();
+        let base_pos = seq.pos();
+        let mut features: Vec<Vec<f32>> = (0..b).map(|_| Vec::with_capacity(10240)).collect();
+        let hs = m.trace_batch(seq, &ids, Some(&mut self.trace), |i, batch_h| {
+            if TAPS.contains(&(i + 1)) {
+                for (feat, h) in features.iter_mut().zip(batch_h) {
+                    for j in 0..2048 {
+                        feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
+                    }
+                }
             }
-            verified.push(exact);
-        };
-        self.policy.observe(
-            verified.len() - 1,
-            guesses.len(),
-            hits,
-            verified.len() * 320,
-        );
+        })?;
+        let mut verified = Vec::with_capacity(b);
+        let mut next = eos;
+        for j in 0..b {
+            let logits = m.logits_for(&hs[j])?;
+            let exact = greedy(&logits)?;
+            verified.push(ids[j]);
+            if j + 1 == b || exact == eos || guesses.get(j) != Some(&exact) {
+                next = exact;
+                break;
+            }
+        }
+        let accepted_count = verified.len();
+        if accepted_count < b {
+            m.rollback_batch(seq, base_pos, accepted_count, b, &self.trace);
+        }
+        seq.next_greedy = Some(next);
+        for feat in &features[..accepted_count] {
+            self.push_features(feat);
+        }
+        let hits: usize = m.metrics.iter().map(|l| l.cache_hits).sum();
+        let reqs: usize = m.metrics.iter().map(|l| l.requests as usize).sum();
+        self.policy
+            .observe(accepted_count - 1, guesses.len(), hits, reqs);
         Ok((verified, next))
     }
 }

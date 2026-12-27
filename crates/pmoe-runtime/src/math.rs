@@ -53,6 +53,39 @@ impl Matrix {
         }
         projection(&self.shape, &self.data, x)
     }
+    pub fn mv_batch(&self, xs: &[&[f32]]) -> Vec<Vec<f32>> {
+        if xs.is_empty() {
+            return vec![];
+        }
+        if xs.len() == 1 {
+            return vec![self.mv(xs[0])];
+        }
+        let rows = self.shape.rows();
+        let out_bytes = rows.saturating_mul(4).next_multiple_of(256);
+        if pmoe_metal::active()
+            && pmoe_metal::supported(self.shape.kind)
+            && rows >= 256
+            && xs.len() <= 16
+            && out_bytes.saturating_mul(xs.len()) <= 2 * 1024 * 1024
+        {
+            let jobs: Vec<_> = xs
+                .iter()
+                .map(|x| pmoe_metal::Job {
+                    buffer: &self.data,
+                    kind: self.shape.kind,
+                    offset: 0,
+                    rows,
+                    x,
+                })
+                .collect();
+            if let Ok(v) = pmoe_metal::batch(&jobs) {
+                return v;
+            }
+        }
+        xs.iter()
+            .map(|x| projection(&self.shape, &self.data, x))
+            .collect()
+    }
 }
 pub fn vector(a: &Archive, name: &str, n: usize) -> Result<Vec<f32>> {
     let t = a.tensor(name)?;

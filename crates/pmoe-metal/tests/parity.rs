@@ -24,7 +24,6 @@ fn projections_on_real_gpu() -> Result<()> {
         let rows = 128;
         let stride = k.bytes(n)?;
         let mut buffer = Buffer::new(stride * rows + 4096)?;
-        let x: Vec<_> = (0..n).map(|_| byte() as f32 * 0.003 - 0.4).collect();
         let data = &mut buffer[4096..];
         for b in data.chunks_exact_mut(k.block().1) {
             for a in b.iter_mut() {
@@ -41,23 +40,39 @@ fn projections_on_real_gpu() -> Result<()> {
                 }
             }
         }
-        let a = Input::new(k, &x);
-        let expected: Vec<_> = data.chunks_exact(stride).map(|w| a.portable(w)).collect();
-        let jobs: Vec<_> = (0..8)
-            .map(|_| Job {
+        let xs: Vec<Vec<f32>> = (0..16)
+            .map(|j| {
+                (0..n)
+                    .map(|i| {
+                        ((byte() as f32 * 0.003 - 0.4) * (1. + 0.05 * j as f32))
+                            + (i % 7) as f32 * 1e-4
+                    })
+                    .collect()
+            })
+            .collect();
+        let expected: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| {
+                let a = Input::new(k, x);
+                data.chunks_exact(stride).map(|w| a.portable(w)).collect()
+            })
+            .collect();
+        let jobs: Vec<_> = xs
+            .iter()
+            .map(|x| Job {
                 kind: k,
                 rows,
                 offset: 4096,
                 buffer: &buffer,
-                x: &x,
+                x,
             })
             .collect();
-        for output in batch(&jobs)? {
-            assert_eq!(output.len(), expected.len());
-            for (i, (cpu, gpu)) in expected.iter().zip(output).enumerate() {
+        for (job_idx, (output, exp)) in batch(&jobs)?.into_iter().zip(&expected).enumerate() {
+            assert_eq!(output.len(), exp.len());
+            for (i, (cpu, gpu)) in exp.iter().zip(output).enumerate() {
                 assert!(
                     (cpu - gpu).abs() <= 1e-5 * (1. + cpu.abs()),
-                    "{k:?} row {i}: {cpu} vs {gpu}"
+                    "{k:?} job {job_idx} row {i}: {cpu} vs {gpu}"
                 );
             }
         }

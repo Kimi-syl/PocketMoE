@@ -4,6 +4,11 @@ use pmoe_format::Archive;
 use pmoe_memory::Sequence;
 use rayon::prelude::*;
 
+#[derive(Default, Clone)]
+pub struct DeltaReplay {
+    qkv: Vec<f32>,
+    ba: Vec<f32>,
+}
 pub struct Delta {
     qkvz: Matrix,
     ba: Matrix,
@@ -26,11 +31,22 @@ impl Delta {
             gamma: vector(m, &path("ssm_norm.weight"), 128)?,
         })
     }
-    pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Vec<f32> {
+    fn step_state(
+        &self,
+        mut z: Vec<f32>,
+        ba: &[f32],
+        seq: &mut Sequence,
+        slot: usize,
+        record: Option<&mut DeltaReplay>,
+    ) -> Vec<f32> {
         let (state, hist) = seq.delta(slot);
-        let mut z = self.qkvz.mv(x);
-        let ba = self.ba.mv(x);
         let (qkv, z) = z.split_at_mut(8192);
+        if let Some(rec) = record {
+            rec.qkv.clear();
+            rec.qkv.extend_from_slice(qkv);
+            rec.ba.clear();
+            rec.ba.extend_from_slice(ba);
+        }
         conv(qkv, hist, &self.conv, 1);
         let (qk, v) = qkv.split_at_mut(4096);
         for h in qk.chunks_exact_mut(128) {
@@ -72,7 +88,79 @@ impl Delta {
                     out[j] *= sigmoid(z[128 * h + j]);
                 }
             });
+        result
+    }
+    pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Vec<f32> {
+        let z = self.qkvz.mv(x);
+        let ba = self.ba.mv(x);
+        let result = self.step_state(z, &ba, seq, slot, None);
         self.output.mv(&result)
+    }
+    pub fn forward_batch(
+        &self,
+        xs: &[Vec<f32>],
+        seq: &mut Sequence,
+        slot: usize,
+        mut replays: Option<&mut Vec<DeltaReplay>>,
+    ) -> Vec<Vec<f32>> {
+        let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let zs = self.qkvz.mv_batch(&refs);
+        let bas = self.ba.mv_batch(&refs);
+        let save = xs.len().saturating_sub(1);
+        if let Some(ref mut r) = replays
+            && r.len() < save
+        {
+            r.resize_with(save, DeltaReplay::default);
+        }
+        let mut results = Vec::with_capacity(xs.len());
+        for (i, (z, ba)) in zs.into_iter().zip(&bas).enumerate() {
+            let rec = replays
+                .as_deref_mut()
+                .and_then(|r| (i < save).then(|| &mut r[i]));
+            results.push(self.step_state(z, ba, seq, slot, rec));
+        }
+        let out_refs: Vec<&[f32]> = results.iter().map(Vec::as_slice).collect();
+        self.output.mv_batch(&out_refs)
+    }
+    /// Replay only the state transition from saved projections (bit-exact rollback).
+    pub fn replay(&self, seq: &mut Sequence, slot: usize, rec: &DeltaReplay) {
+        let (state, hist) = seq.delta(slot);
+        let mut qkv = rec.qkv.clone();
+        conv(&mut qkv, hist, &self.conv, 1);
+        let (qk, v) = qkv.split_at_mut(4096);
+        for h in qk[2048..].chunks_exact_mut(128) {
+            let s = ((h.iter().map(|a| (a * a) as f64).sum::<f64>() as f32 + 1e-6) / 128.)
+                .sqrt()
+                .recip();
+            h.iter_mut()
+                .for_each(|x| *x = (*x * s) * 128f32.sqrt().recip());
+        }
+        let k = &qk[2048..4096];
+        let ba = &rec.ba;
+        state
+            .par_chunks_exact_mut(128 * 128)
+            .enumerate()
+            .for_each(|(h, s)| {
+                let at = (h % 16) * 128;
+                let k = &k[at..at + 128];
+                let beta = sigmoid(ba[h]);
+                let alpha = ba[h + 32] + self.dt[h];
+                let softplus = if alpha > 20. {
+                    alpha
+                } else {
+                    alpha.exp().ln_1p()
+                };
+                let decay = (self.a[h] * softplus).exp();
+                for (j, row) in s.chunks_exact_mut(128).enumerate() {
+                    for a in &mut *row {
+                        *a *= decay;
+                    }
+                    let d = beta * (v[128 * h + j] - dot(row, k));
+                    for (a, b) in row.iter_mut().zip(k) {
+                        *a += d * b;
+                    }
+                }
+            });
     }
 }
 pub struct Ple {
@@ -130,6 +218,26 @@ impl Ple {
         } else {
             ids.next().copied().unwrap_or(self.eos)
         };
+        self.rows_with_history(prev, older, id)
+    }
+    pub fn rows_for_batch(&self, history: &[u32], batch: &[u32], idx: usize) -> Result<Vec<f32>> {
+        let prev = if idx >= 1 {
+            batch[idx - 1]
+        } else {
+            history.last().copied().unwrap_or(self.eos)
+        };
+        let older = if prev == self.eos {
+            self.eos
+        } else if idx >= 2 {
+            batch[idx - 2]
+        } else if idx == 1 {
+            history.last().copied().unwrap_or(self.eos)
+        } else {
+            history.iter().rev().nth(1).copied().unwrap_or(self.eos)
+        };
+        self.rows_with_history(prev, older, batch[idx])
+    }
+    fn rows_with_history(&self, prev: u32, older: u32, id: u32) -> Result<Vec<f32>> {
         let [a, b, c] = self.multipliers;
         let h2 = a.wrapping_mul(id.into()) ^ b.wrapping_mul(prev.into());
         let h3 = h2 ^ c.wrapping_mul(older.into());
@@ -146,6 +254,15 @@ impl Ple {
         Ok(emb)
     }
     pub fn forward(&self, h: &mut [f32], seq: &mut Sequence, emb: &[f32]) {
+        self.forward_record(h, seq, emb, None);
+    }
+    pub fn forward_record(
+        &self,
+        h: &mut [f32],
+        seq: &mut Sequence,
+        emb: &[f32],
+        record: Option<&mut Vec<f32>>,
+    ) {
         let mut k = self.key.mv(emb);
         let value = self.value.mv(emb);
         let mut q = h.to_vec();
@@ -165,9 +282,17 @@ impl Ple {
             y.extend_from_slice(&gated[r.clone()]);
             norm(&mut y[r.clone()], &self.norm_c[r]);
         }
+        if let Some(rec) = record {
+            rec.clear();
+            rec.extend_from_slice(&y);
+        }
         conv(&mut y, seq.ple(), &self.conv, 3);
         for i in 0..8192 {
             h[i] += gated[i] + y[i];
         }
+    }
+    pub fn replay(&self, seq: &mut Sequence, y_in: &[f32]) {
+        let mut tmp = y_in.to_vec();
+        conv(&mut tmp, seq.ple(), &self.conv, 3);
     }
 }
