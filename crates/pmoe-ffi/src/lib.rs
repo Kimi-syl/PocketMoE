@@ -183,11 +183,12 @@ pub unsafe extern "C" fn pmoe_run(
         h.stop.store(false, Ordering::Release);
         let stopped = || h.stop.load(Ordering::Acquire);
         let start = Instant::now();
-        let n = max_tokens as usize;
+        let unlimited = max_tokens == 0;
+        let reserve = if unlimited { 1 } else { max_tokens as usize };
         let before = s.draft.as_ref().map_or(0, |d| d.policy.rounds);
         let mut turn = if flags & 4 != 0 {
             ensure!(len == 0, "resume does not accept a prompt");
-            if n + s.sequence().pos() > s.sequence().capacity() {
+            if reserve + s.sequence().pos() > s.sequence().capacity() {
                 return Ok(1);
             }
             Turn {
@@ -199,19 +200,24 @@ pub unsafe extern "C" fn pmoe_run(
             let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(prompt, len) })?;
             let ids = s.tokenizer.encode(text, flags & 2 != 0)?;
             stats.prompt = ids.len() as u64;
-            if n > s.sequence().capacity()
-                || (flags & 1 == 0 && ids.len() + n > s.sequence().capacity())
+            if reserve > s.sequence().capacity()
+                || (flags & 1 == 0 && ids.len() + reserve > s.sequence().capacity())
             {
                 return Ok(1);
             }
-            s.prefill_until(&ids, n, stopped)?
+            s.prefill_until(&ids, reserve, stopped)?
         };
         stats.prompt = (turn.prefix + turn.evaluated) as u64;
         stats.cached = turn.prefix as u64;
         stats.compacted = turn.compacted as u64;
         stats.prefill_us = turn.prefill_us;
         if !stopped() {
-            s.generate(&mut turn, n, |id, bytes| {
+            let gen_limit = if unlimited {
+                s.sequence().capacity().saturating_sub(s.sequence().pos())
+            } else {
+                reserve
+            };
+            s.generate(&mut turn, gen_limit, |id, bytes| {
                 if stats.first_token_us == 0 {
                     stats.first_token_us = start.elapsed().as_micros() as u64;
                 }
