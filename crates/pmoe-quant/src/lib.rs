@@ -1,7 +1,7 @@
 //! Portable GGUF block formats used by Qwen4 and DFlash2.
 use anyhow::{Result, bail, ensure};
 mod decode;
-pub use decode::Input;
+pub use decode::{Input, grids};
 /// Q4_0 stores two signed nibbles offset by eight and one FP16 scale per 32 values.
 pub fn encode_q4(x: &[f32], out: &mut [u8]) -> Result<()> {
     ensure!(

@@ -5,7 +5,7 @@ use rayon::prelude::*;
 
 pub struct Matrix {
     pub shape: Tensor,
-    pub data: Vec<u8>,
+    pub data: pmoe_metal::Buffer,
 }
 pub fn projection(t: &Tensor, data: &[u8], x: &[f32]) -> Vec<f32> {
     assert_eq!(t.dims[0], x.len());
@@ -31,10 +31,26 @@ impl Matrix {
             "wrong shape for {name}: {:?}",
             shape.dims
         );
-        let data = a.load(name)?;
+        let mut data = pmoe_metal::Buffer::new(shape.bytes)?;
+        pmoe_format::read_at(&a.file, shape.offset, &mut data)?;
         Ok(Self { shape, data })
     }
     pub fn mv(&self, x: &[f32]) -> Vec<f32> {
+        if pmoe_metal::active()
+            && pmoe_metal::supported(self.shape.kind)
+            && self.shape.rows() >= 256
+        {
+            let job = pmoe_metal::Job {
+                buffer: &self.data,
+                kind: self.shape.kind,
+                offset: 0,
+                rows: self.shape.rows(),
+                x,
+            };
+            if let Ok(mut v) = pmoe_metal::batch(&[job]) {
+                return v.remove(0);
+            }
+        }
         projection(&self.shape, &self.data, x)
     }
 }

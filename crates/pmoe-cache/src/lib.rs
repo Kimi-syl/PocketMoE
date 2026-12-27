@@ -13,7 +13,7 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Key(pub usize, pub usize);
 struct Content {
-    bytes: Vec<u8>,
+    bytes: pmoe_metal::Buffer,
     ready: bool,
     error: Option<String>,
     elapsed: Duration,
@@ -33,8 +33,14 @@ pub struct Lease {
     pub hit: bool,
     pub predicted: bool,
 }
+pub struct Guard<'a>(std::sync::MutexGuard<'a, Content>, pub Duration);
+impl Guard<'_> {
+    pub fn buffer(&self) -> &pmoe_metal::Buffer {
+        &self.0.bytes
+    }
+}
 impl Lease {
-    pub fn read<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<(T, Duration)> {
+    pub fn ready(&self) -> Result<Guard<'_>> {
         let data = self.slot.content.lock().unwrap();
         let data = self.slot.ready.wait_while(data, |d| !d.ready).unwrap();
         if let Some(e) = &data.error {
@@ -45,7 +51,11 @@ impl Lease {
         } else {
             data.elapsed
         };
-        Ok((f(&data.bytes), elapsed))
+        Ok(Guard(data, elapsed))
+    }
+    pub fn read<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<(T, Duration)> {
+        let guard = self.ready()?;
+        Ok((f(guard.buffer()), guard.1))
     }
 }
 type Job = (Key, Arc<Slot>);
@@ -195,9 +205,9 @@ impl Ring {
                 .unwrap()
                 .bytes
         } else {
-            Vec::with_capacity(self.stride)
+            pmoe_metal::Buffer::new(self.stride)?
         };
-        bytes.resize(size, 0);
+        bytes.resize(size);
         let slot = Arc::new(Slot {
             content: Mutex::new(Content {
                 bytes,

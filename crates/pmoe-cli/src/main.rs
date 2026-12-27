@@ -25,7 +25,7 @@ fn main() -> Result<()> {
                 && let Some(case) = args.get(5)
             {
                 ensure!(
-                    matches!(case.as_str(), "code" | "text" | "agent"),
+                    matches!(case.as_str(), "code" | "text" | "agent" | "long"),
                     "unknown case"
                 );
             }

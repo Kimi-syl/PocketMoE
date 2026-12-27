@@ -14,11 +14,15 @@ use moe::{Mixer, Moe, combine};
 use pmoe_cache::Ring;
 use pmoe_format::Archive;
 pub use pmoe_memory::{MAX_CTX, Sequence};
+pub use pmoe_metal::{activate as enable_metal, active as using_metal};
 use recurrent::{Delta, Ple};
 use std::{path::Path, time::Instant};
 
 #[derive(Debug, Default, Clone)]
 pub struct LayerMetrics {
+    pub requests: u64,
+    pub free_bytes: usize,
+    pub metal_us: u64,
     pub layer: usize,
     pub read_us: u64,
     pub cache_hits: usize,
@@ -44,6 +48,7 @@ pub struct Model {
     output: Matrix,
     ring: Ring,
     pub metrics: Vec<LayerMetrics>,
+    pub totals: [LayerMetrics; 40],
     pub prefetch: bool,
 }
 impl Model {
@@ -94,6 +99,10 @@ impl Model {
             output,
             ring,
             metrics: vec![],
+            totals: std::array::from_fn(|layer| LayerMetrics {
+                layer,
+                ..Default::default()
+            }),
             prefetch: false,
         })
     }
@@ -121,7 +130,9 @@ impl Model {
             .decode(&self.arch.row(name, id as usize)?, &mut x)?;
         let mut h = x.repeat(4);
         self.metrics.clear();
+        let failures = pmoe_metal::failures();
         for (i, l) in self.layers.iter().enumerate() {
+            let metal_start = pmoe_metal::gpu_ns();
             let start = Instant::now();
             let mut metrics = LayerMetrics {
                 layer: i,
@@ -146,14 +157,40 @@ impl Model {
             let y = l.moe.forward(&input, &mut self.ring, next, &mut metrics)?;
             combine(&mut h, &y, &inject);
             metrics.total_us = start.elapsed().as_micros() as u64;
+            metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
+            #[cfg(target_os = "ios")]
+            {
+                unsafe extern "C" {
+                    fn os_proc_available_memory() -> usize;
+                }
+                // SAFETY: Apple's process memory query has no arguments.
+                metrics.free_bytes = unsafe { os_proc_available_memory() };
+            }
+            let total = &mut self.totals[i];
+            total.requests += 8;
+            total.free_bytes = metrics.free_bytes;
+            total.total_us += metrics.total_us;
+            total.read_us += metrics.read_us;
+            total.metal_us += metrics.metal_us;
+            total.cache_hits += metrics.cache_hits;
+            total.prefetched += metrics.prefetched;
+            total.prefetch_hits += metrics.prefetch_hits;
             self.metrics.push(metrics);
             observe(i, &h);
         }
+        ensure!(
+            pmoe_metal::failures() == failures,
+            "Metal matrix dispatch failed"
+        );
         seq.commit_token(id)?;
         if !logits {
             return Ok(vec![]);
         }
         let scores = self.output.mv(&self.head.mix(&h).0);
+        ensure!(
+            pmoe_metal::failures() == failures,
+            "Metal output dispatch failed"
+        );
         seq.next_greedy = Some(greedy(&scores)?);
         Ok(scores)
     }

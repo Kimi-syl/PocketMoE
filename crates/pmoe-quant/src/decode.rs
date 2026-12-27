@@ -37,6 +37,14 @@ static XXS: [[i8; 8]; 256] = expand(include_bytes!("iq2xxs.bin"), IQ2);
 static XS: [[i8; 8]; 512] = expand(include_bytes!("iq2xs.bin"), IQ2);
 static S: [[i8; 8]; 1024] = expand(include_bytes!("iq2s.bin"), IQ2);
 static ONE: [[i8; 8]; 2048] = expand(include_bytes!("iq1s.bin"), [-1, 0, 1, 0]);
+pub fn grids() -> Vec<i8> {
+    [&XXS[..], &XS[..], &S[..], &ONE[..]]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect()
+}
 const NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
@@ -196,6 +204,9 @@ pub struct Input<'a> {
     rounded: Vec<f32>,
 }
 impl<'a> Input<'a> {
+    pub fn quantized(&self) -> (&[i8], &[f32]) {
+        (&self.quant, &self.scales)
+    }
     pub fn new(kind: Kind, x: &'a [f32]) -> Self {
         let mut input = Self {
             kind,

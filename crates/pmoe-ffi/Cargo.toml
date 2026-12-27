@@ -11,8 +11,9 @@ crate-type = ["staticlib", "rlib"]
 anyhow.workspace = true
 pmoe-runtime.workspace = true
 pmoe-format.workspace = true
-pmoe-tokenizer.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+metal=["pmoe-runtime/metal"]

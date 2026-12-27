@@ -20,6 +20,7 @@ pmoe-format = { path = "crates/pmoe-format" }
 pmoe-tokenizer = { path = "crates/pmoe-tokenizer" }
 pmoe-cache = { path = "crates/pmoe-cache" }
 pmoe-memory = { path = "crates/pmoe-memory" }
+pmoe-metal = { path = "crates/pmoe-metal" }
 pmoe-runtime = { path = "crates/pmoe-runtime" }
 [profile.release]
 debug = 1

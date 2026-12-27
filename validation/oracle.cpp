@@ -84,7 +84,9 @@ int main(int argc,char **argv) try {
     int pos=0;
     auto eval=[&](const llama_token *ids,int count){
         while(count>0){
-            int size=std::min(count,256);
+            // Match the standalone reference's per-token execution. Larger
+            // prefill batches can select a different Flash Attention kernel.
+            int size=std::min(count,std::getenv("PMOE_SERIAL") ? 1 : 256);
             llama_batch_ext_clear(b);
             for(int i=0;i<size;++i){
                 check(llama_batch_ext_add_token(b,0,ids[i])==i&&llama_batch_ext_set_pos(b,i,&pos)&&
@@ -93,6 +95,7 @@ int main(int argc,char **argv) try {
             }
             check(llama_process(c,LLAMA_PROCESS_TYPE_DECODE,b)==0,"decode failed");
             ids+=size;count-=size;
+            if(pos%128==0)std::cerr<<"oracle depth "<<pos<<"\n";
         }
     };
     std::ofstream tokens(out/"tokens.txt");

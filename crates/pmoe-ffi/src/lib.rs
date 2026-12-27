@@ -1,1 +1,289 @@
+//! C entry points. See include/pocketmoe.h for pointer lifetime and threading rules.
+use anyhow::{Context, Result, ensure};
+use pmoe_runtime::{Draft, Model, Session, Turn, enable_metal, using_metal};
+use std::{
+    cell::RefCell,
+    ffi::{CStr, CString, c_char, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
+thread_local! {static LAST:RefCell<CString>=RefCell::new(CString::default());}
+fn boundary<T>(fallback: T, body: impl FnOnce() -> Result<T>) -> T {
+    LAST.with(|s| *s.borrow_mut() = CString::default());
+    let message = match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(Ok(value)) => return value,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "PocketMoE internal panic".into(),
+    };
+    LAST.with(|s| *s.borrow_mut() = CString::new(message.replace('\0', " ")).unwrap());
+    fallback
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pmoe_error() -> *const c_char {
+    LAST.with(|s| s.borrow().as_ptr())
+}
+
+#[repr(C)]
+pub struct Config {
+    abi: u32,
+    capacity: u32,
+    cache_mib: u32,
+    io_workers: u32,
+    flags: u32,
+    draft_max: u32,
+    first: *const c_char,
+    ple: *const c_char,
+    draft: *const c_char,
+    checkpoint_dir: *const c_char,
+}
+#[derive(Default)]
+#[repr(C)]
+pub struct Stats {
+    prompt: u64,
+    cached: u64,
+    compacted: u64,
+    generated: u64,
+    proposed: u64,
+    accepted: u64,
+    rounds: u64,
+    prefill_us: u64,
+    decode_us: u64,
+    first_token_us: u64,
+    epoch: u64,
+    stopped: u32,
+    metal: u32,
+}
+#[repr(C)]
+pub struct Layer {
+    total_us: u64,
+    read_us: u64,
+    metal_us: u64,
+    hits: u64,
+    prefetch_hits: u64,
+    prefetched: u64,
+    requests: u64,
+    free_bytes: u64,
+}
+type Emit = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize) -> i32;
+pub struct Handle {
+    session: Mutex<Session>,
+    stop: AtomicBool,
+}
+impl Handle {
+    fn lock(&self) -> Result<MutexGuard<'_, Session>> {
+        self.session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session must be reopened after a panic"))
+    }
+}
+unsafe fn path(p: *const c_char) -> Result<PathBuf> {
+    ensure!(!p.is_null(), "missing path");
+    // SAFETY: C caller owns each NUL-terminated string until this call returns.
+    Ok(PathBuf::from(unsafe { CStr::from_ptr(p) }.to_str()?))
+}
+
+/// # Safety
+/// Pass a valid config with live NUL-terminated path strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_open(config: *const Config) -> *mut Handle {
+    boundary(std::ptr::null_mut(), || {
+        let c = unsafe { config.as_ref() }.context("missing config")?;
+        ensure!(
+            c.abi == 1 && c.flags & !3 == 0 && c.draft_max <= 6,
+            "invalid ABI or configuration"
+        );
+        ensure!(
+            (1..=98304).contains(&c.capacity) && (1..=8192).contains(&c.cache_mib),
+            "invalid context or cache"
+        );
+        let first = unsafe { path(c.first)? };
+        let ple = unsafe { path(c.ple)? };
+        let cp = if c.checkpoint_dir.is_null() {
+            None
+        } else {
+            Some(unsafe { path(c.checkpoint_dir)? })
+        };
+        if c.flags & 1 != 0 {
+            enable_metal()?;
+        }
+        ensure!(
+            using_metal() == (c.flags & 1 != 0),
+            "choose one backend per process after Metal activation"
+        );
+        let mut m = Model::open(
+            first,
+            ple,
+            (c.cache_mib as usize) << 20,
+            c.io_workers as usize,
+        )?;
+        m.prefetch = c.flags & 2 != 0;
+        let draft = if c.draft.is_null() {
+            None
+        } else {
+            let mut d = Draft::open(unsafe { path(c.draft)? })?;
+            d.policy
+                .set_limit((c.draft_max > 0).then_some(c.draft_max as usize))?;
+            Some(d)
+        };
+        let session = Session::new(m, c.capacity as usize, draft, cp.as_deref())?;
+        Ok(Box::into_raw(Box::new(Handle {
+            session: Mutex::new(session),
+            stop: AtomicBool::new(false),
+        })))
+    })
+}
+/// # Safety
+/// Only close an open handle once, after all in-flight calls finish.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_close(p: *mut Handle) {
+    if !p.is_null() {
+        boundary((), || {
+            drop(unsafe { Box::from_raw(p) });
+            Ok(())
+        })
+    }
+}
+/// # Safety
+/// Handle must be null or live until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_stop(p: *const Handle) {
+    if let Some(h) = unsafe { p.as_ref() } {
+        h.stop.store(true, Ordering::Release);
+    }
+}
+/// # Safety
+/// Valid handle, initialized prompt bytes, writable stats and a callback whose
+/// user data remains live. The callback must not reenter except for stop.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_run(
+    p: *const Handle,
+    prompt: *const u8,
+    len: usize,
+    max_tokens: u32,
+    flags: u32,
+    emit: Option<Emit>,
+    user: *mut c_void,
+    out: *mut Stats,
+) -> i32 {
+    boundary(-1, || {
+        let h = unsafe { p.as_ref() }.context("missing handle")?;
+        let stats = unsafe { out.as_mut() }.context("missing stats")?;
+        *stats = Stats::default();
+        ensure!(
+            flags & !7 == 0 && len <= 16 << 20 && (len == 0 || !prompt.is_null()),
+            "invalid prompt or flags"
+        );
+        let mut s = h.lock()?;
+        h.stop.store(false, Ordering::Release);
+        let stopped = || h.stop.load(Ordering::Acquire);
+        let start = Instant::now();
+        let n = max_tokens as usize;
+        let before = s.draft.as_ref().map_or(0, |d| d.policy.rounds);
+        let mut turn = if flags & 4 != 0 {
+            ensure!(len == 0, "resume does not accept a prompt");
+            if n + s.sequence().pos() > s.sequence().capacity() {
+                return Ok(1);
+            }
+            Turn {
+                prefix: s.sequence().pos(),
+                ..Default::default()
+            }
+        } else {
+            ensure!(len != 0, "empty prompt");
+            let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(prompt, len) })?;
+            let ids = s.tokenizer.encode(text, flags & 2 != 0)?;
+            stats.prompt = ids.len() as u64;
+            if n > s.sequence().capacity()
+                || (flags & 1 == 0 && ids.len() + n > s.sequence().capacity())
+            {
+                return Ok(1);
+            }
+            s.prefill_until(&ids, n, stopped)?
+        };
+        stats.prompt = (turn.prefix + turn.evaluated) as u64;
+        stats.cached = turn.prefix as u64;
+        stats.compacted = turn.compacted as u64;
+        stats.prefill_us = turn.prefill_us;
+        if !stopped() {
+            s.generate(&mut turn, n, |id, bytes| {
+                if stats.first_token_us == 0 {
+                    stats.first_token_us = start.elapsed().as_micros() as u64;
+                }
+                if let Some(cb) = emit
+                    && unsafe { cb(user, id, bytes.as_ptr(), bytes.len()) } == 0
+                {
+                    h.stop.store(true, Ordering::Release);
+                }
+                !stopped()
+            })?;
+        }
+        stats.generated = turn.output.len() as u64;
+        stats.proposed = turn.proposed as u64;
+        stats.accepted = turn.accepted as u64;
+        stats.rounds = (s.draft.as_ref().map_or(0, |d| d.policy.rounds) - before) as u64;
+        stats.decode_us = turn.decode_us;
+        stats.epoch = s.epoch();
+        stats.stopped = stopped() as u32;
+        stats.metal = using_metal() as u32;
+        Ok(0)
+    })
+}
+/// # Safety
+/// p must be a live handle and out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_layer(p: *const Handle, i: u32, out: *mut Layer) -> i32 {
+    boundary(-1, || {
+        let s = unsafe { p.as_ref() }.context("missing handle")?.lock()?;
+        let l = s
+            .model
+            .totals
+            .get(i as usize)
+            .context("layer must be 0..39")?;
+        *unsafe { out.as_mut() }.context("missing telemetry destination")? = Layer {
+            total_us: l.total_us,
+            read_us: l.read_us,
+            metal_us: l.metal_us,
+            hits: l.cache_hits as u64,
+            prefetch_hits: l.prefetch_hits as u64,
+            prefetched: l.prefetched as u64,
+            requests: l.requests,
+            free_bytes: l.free_bytes as u64,
+        };
+        Ok(0)
+    })
+}
+macro_rules! control {
+    ($name:ident,$action:expr) => {
+        /// # Safety
+        /// p must be a live handle with no concurrent close.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(p: *const Handle) -> i32 {
+            boundary(-1, || {
+                let mut s = unsafe { p.as_ref() }.context("missing handle")?.lock()?;
+                ($action)(&mut *s)?;
+                Ok(0)
+            })
+        }
+    };
+}
+control!(pmoe_checkpoint, |s: &mut Session| s.save());
+control!(pmoe_restore, |s: &mut Session| s.restore());
+control!(pmoe_reset, |s: &mut Session| -> Result<()> {
+    s.reset();
+    Ok(())
+});
+/// # Safety
+/// Both paths must be NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_pack(first: *const c_char, dest: *const c_char) -> i32 {
+    boundary(-1, || {
+        pmoe_format::pack(unsafe { path(first)? }, unsafe { path(dest)? })?;
+        Ok(0)
+    })
+}

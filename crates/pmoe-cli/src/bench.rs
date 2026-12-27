@@ -25,13 +25,18 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
         MAX_CTX
     };
     let begin = Instant::now();
+    if std::env::var_os("PMOE_METAL").is_some() {
+        pmoe_runtime::enable_metal()?;
+    }
     let mut m = Model::open(&args[1], &args[2], 256 << 20, 4)?;
     m.prefetch = std::env::var_os("PMOE_PREFETCH").is_some();
     let tok = Tokenizer::load(m.archive())?;
     let load = begin.elapsed().as_secs_f64();
     let mut passed = true;
     let mode = if check { "validate" } else { "bench" };
-    for name in if check {
+    for name in if check && args.get(5).is_some_and(|s| s == "long") {
+        vec!["long"]
+    } else if check {
         vec!["code", "text", "agent"]
     } else {
         vec!["custom"]
@@ -41,6 +46,10 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
         }
         let mut seq = Sequence::new(ctx)?;
         let dir = Path::new(&args[3]).join(format!("validation-{name}"));
+        let dump = std::env::var_os("PMOE_LOGITS_DIR").map(std::path::PathBuf::from);
+        if let Some(out) = &dump {
+            fs::create_dir_all(out)?;
+        }
         let mut expected = vec![];
         if check {
             for line in fs::read_to_string(dir.join("tokens.txt"))?.lines() {
@@ -58,6 +67,7 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
         );
         for turn in 0..turns {
             let prompt = match (name, turn) {
+                ("long", _) => fs::read_to_string(dir.join("prompt.txt"))?,
                 ("code", _) => include_str!("../../../validation/code.txt").to_string(),
                 ("text", _) => include_str!("../../../validation/text.txt").to_string(),
                 ("agent", 0) => include_str!("../../../validation/agent.txt").to_string(),
@@ -84,6 +94,9 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
             let mut logits = vec![];
             for (i, &id) in input.iter().enumerate() {
                 logits = m.step(&mut seq, id, i + 1 == input.len())?;
+                if (i + 1) % 128 == 0 {
+                    eprintln!("PocketMoE depth {}", seq.pos());
+                }
             }
             let prefill = start.elapsed().as_secs_f64();
             let mut decoded = vec![];
@@ -94,6 +107,10 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
             let mut reads = 0;
             for i in 0..steps {
                 let id = greedy(&logits)?;
+                if let Some(out) = &dump {
+                    let bytes: Vec<_> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    fs::write(out.join(format!("{name}-{turn}-{i}.f32")), bytes)?;
+                }
                 decoded.push(id);
                 if check {
                     let r = read_logits(&dir.join(format!("logits-{turn}-{i}.f32")))?;
@@ -126,7 +143,7 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
             println!(
                 "{}",
                 json!({
-                    "mode":mode,"case":name,"turn":turn+1,"engine":"PocketMoE CPU","capacity":ctx,
+                    "mode":mode,"case":name,"turn":turn+1,"engine":if pmoe_runtime::using_metal(){"PocketMoE Metal"}else{"PocketMoE CPU"},"capacity":ctx,
                     "load_s":load,"prefix":prefix,"prompt_tokens":input.len(),"actual_depth":prefix+input.len(),
                     "prefill_s":prefill,"steps":steps,"timed_decode_tokens":tg,"decode_s":elapsed,
                     "decode_tps":if tg>0{Some(tg as f64/elapsed)}else{None},

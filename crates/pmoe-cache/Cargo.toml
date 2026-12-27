@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 pmoe-format.workspace = true
+pmoe-metal.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

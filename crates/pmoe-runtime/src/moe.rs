@@ -89,6 +89,52 @@ impl Moe {
         let hidden = swiglu(projection(g, gate, x), projection(u, up, x));
         projection(d, down, &hidden)
     }
+    fn gpu_experts(
+        &self,
+        leases: &[pmoe_cache::Lease],
+        x: &[f32],
+    ) -> Result<Vec<(Vec<f32>, std::time::Duration)>> {
+        use pmoe_metal::{Job, batch};
+        let guards = leases
+            .iter()
+            .map(|l| l.ready())
+            .collect::<Result<Vec<_>>>()?;
+        let [gate, up, down] = &self.weights;
+        let mut jobs = Vec::with_capacity(16);
+        for g in &guards {
+            jobs.push(Job {
+                buffer: g.buffer(),
+                offset: 0,
+                kind: gate.kind,
+                rows: gate.rows(),
+                x,
+            });
+            jobs.push(Job {
+                buffer: g.buffer(),
+                offset: gate.plane_size(),
+                kind: up.kind,
+                rows: up.rows(),
+                x,
+            });
+        }
+        let mut projected = batch(&jobs)?.into_iter();
+        let hidden: Vec<_> = (0..guards.len())
+            .map(|_| swiglu(projected.next().unwrap(), projected.next().unwrap()))
+            .collect();
+        let jobs: Vec<_> = guards
+            .iter()
+            .zip(&hidden)
+            .map(|(g, h)| Job {
+                buffer: g.buffer(),
+                offset: gate.plane_size() + up.plane_size(),
+                kind: down.kind,
+                rows: down.rows(),
+                x: h,
+            })
+            .collect();
+        let y = batch(&jobs)?;
+        Ok(y.into_iter().zip(guards.iter().map(|g| g.1)).collect())
+    }
     pub fn forward(
         &self,
         x: &[f32],
@@ -126,6 +172,11 @@ impl Moe {
         };
         let (routed, shared) = rayon::join(
             || {
+                if pmoe_metal::active()
+                    && self.weights.iter().all(|t| pmoe_metal::supported(t.kind))
+                {
+                    return self.gpu_experts(&leases, x);
+                }
                 leases
                     .par_iter()
                     .map(|l| l.read(|bytes| self.expert(x, bytes)))

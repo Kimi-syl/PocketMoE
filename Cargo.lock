@@ -219,6 +219,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "pmoe-format",
+ "pmoe-metal",
  "tempfile",
 ]
 
@@ -245,8 +246,6 @@ dependencies = [
  "anyhow",
  "pmoe-format",
  "pmoe-runtime",
- "pmoe-tokenizer",
- "serde_json",
  "tempfile",
 ]
 
@@ -271,6 +270,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmoe-metal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pmoe-quant",
+]
+
+[[package]]
 name = "pmoe-quant"
 version = "0.1.0"
 dependencies = [
@@ -288,6 +295,7 @@ dependencies = [
  "pmoe-cache",
  "pmoe-format",
  "pmoe-memory",
+ "pmoe-metal",
  "pmoe-quant",
  "pmoe-tokenizer",
  "rayon",

@@ -9,9 +9,13 @@ pmoe-format.workspace = true
 pmoe-quant.workspace = true
 pmoe-tokenizer.workspace = true
 pmoe-cache.workspace = true
+pmoe-metal.workspace = true
 pmoe-memory.workspace = true
 rayon.workspace = true
 half.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+metal=["pmoe-metal/metal"]

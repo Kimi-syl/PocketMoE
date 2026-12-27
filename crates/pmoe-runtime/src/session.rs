@@ -58,6 +58,10 @@ impl Session {
     }
     pub fn reset(&mut self) {
         self.seq.reset();
+        self.model.totals = std::array::from_fn(|layer| super::LayerMetrics {
+            layer,
+            ..Default::default()
+        });
         self.epoch += 1;
         self.invalid = false;
         if let Some(d) = &mut self.draft {
@@ -135,6 +139,14 @@ impl Session {
         Ok(result)
     }
     pub fn prefill(&mut self, ids: &[u32], reserve: usize) -> Result<Turn> {
+        self.prefill_until(ids, reserve, || false)
+    }
+    pub fn prefill_until(
+        &mut self,
+        ids: &[u32],
+        reserve: usize,
+        stop: impl Fn() -> bool,
+    ) -> Result<Turn> {
         ensure!(
             !ids.is_empty() && ids.iter().all(|&v| v < 248320),
             "invalid prompt"
@@ -169,11 +181,17 @@ impl Session {
         }
         let prefix = self.seq.pos();
         for (i, &id) in fitted.iter().enumerate().skip(prefix) {
+            if stop() {
+                if self.checkpoint.is_some() {
+                    self.save()?;
+                }
+                break;
+            }
             self.step(id, i + 1 == fitted.len())?;
         }
         Ok(Turn {
             prefix,
-            evaluated: fitted.len() - prefix,
+            evaluated: self.seq.pos() - prefix,
             compacted,
             prefill_us: start.elapsed().as_micros() as u64,
             ..Default::default()
