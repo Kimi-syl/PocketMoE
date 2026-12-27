@@ -1,0 +1,11 @@
+[package]
+name = "pmoe-quant"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

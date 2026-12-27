@@ -1,0 +1,11 @@
+[package]
+name = "pmoe-cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pmoe-format.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

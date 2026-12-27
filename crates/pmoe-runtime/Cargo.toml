@@ -1,0 +1,17 @@
+[package]
+name = "pmoe-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pmoe-format.workspace = true
+pmoe-quant.workspace = true
+pmoe-tokenizer.workspace = true
+pmoe-cache.workspace = true
+pmoe-memory.workspace = true
+rayon.workspace = true
+half.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

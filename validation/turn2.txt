@@ -1,0 +1,6 @@
+<|im_end|>
+<|im_start|>user
+<tool_response>
+{"city":"香港","temperature":21}
+</tool_response><|im_end|>
+<|im_start|>assistant

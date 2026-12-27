@@ -1,0 +1,12 @@
+[package]
+name = "pmoe-memory"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pmoe-quant.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

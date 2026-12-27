@@ -1,0 +1,22 @@
+[package]
+name = "pmoe-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "pmoe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+pmoe-runtime.workspace = true
+pmoe-format.workspace = true
+pmoe-quant.workspace = true
+pmoe-tokenizer.workspace = true
+pmoe-cache.workspace = true
+pmoe-memory.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,10 @@
+/target/
+*.gguf
+*.pmoe
+*.partial
+*.metallib
+*.air
+__pycache__/
+*.pstate
+/results/
+.DS_Store

@@ -1,0 +1,5 @@
+<|im_start|>system
+You can call the weather tool.<|im_end|>
+<|im_start|>user
+What's the weather in 香港? 🌦️<|im_end|>
+<|im_start|>assistant

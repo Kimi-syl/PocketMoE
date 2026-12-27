@@ -1,0 +1,63 @@
+use anyhow::{Result, bail, ensure};
+use pmoe_format::{Archive, pack, verify};
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let get = |i: usize| -> Result<&str> {
+        Ok(args
+            .get(i)
+            .ok_or_else(|| anyhow::anyhow!("missing argument {i}"))?
+            .as_str())
+    };
+    match get(0)? {
+        "inspect" => {
+            let m = Archive::open(get(1)?)?;
+            println!(
+                "{} tensors={} packed={} bytes={}",
+                m.text("general.architecture").unwrap_or("continuation"),
+                m.tensors.len(),
+                m.packed,
+                m.data_end
+            );
+            for (name, t) in &m.tensors {
+                println!(
+                    "{name} {:?} {:?} offset={} stride={}",
+                    t.kind, t.dims, t.offset, t.stride
+                );
+            }
+        }
+        "pack" => {
+            ensure!(args.len() == 3, "pack SHARD1 OUTPUT");
+            let n = pack(get(1)?, get(2)?)?;
+            println!("packed and verified {n} bytes");
+        }
+        "verify" => {
+            let m = verify(get(1)?)?;
+            println!("verified {} tensors", m.tensors.len())
+        }
+        "compare" => {
+            ensure!(args.len() == 3, "compare SHARD1 PACKED");
+            println!("matched {} bytes", pmoe_format::compare(get(1)?, get(2)?)?);
+        }
+        "retire-source" => {
+            ensure!(
+                args.len() == 4 && get(3)? == "--remove-verified-first-shard",
+                "retire-source SHARD1 PACKED --remove-verified-first-shard"
+            );
+            let path = std::path::Path::new(get(1)?);
+            let md = path.symlink_metadata()?;
+            ensure!(
+                md.is_file() && path.extension().is_some_and(|ext| ext == "gguf"),
+                "expected a regular .gguf file"
+            );
+            pmoe_format::compare(path, get(2)?)?;
+            let now = path.symlink_metadata()?;
+            ensure!(
+                now.is_file() && md.len() == now.len() && md.modified()? == now.modified()?,
+                "source changed during verification"
+            );
+            std::fs::remove_file(path)?;
+        }
+        _ => bail!("expected inspect, pack, verify, compare or retire-source"),
+    }
+    Ok(())
+}
