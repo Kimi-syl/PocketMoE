@@ -25,7 +25,7 @@ fn projections_on_real_gpu() -> Result<()> {
         let stride = k.bytes(n)?;
         let mut buffer = Buffer::new(stride * rows + 4096)?;
         let data = &mut buffer[4096..];
-        for b in data.chunks_exact_mut(k.block().1) {
+        for (block, b) in data.chunks_exact_mut(k.block().1).enumerate() {
             for a in b.iter_mut() {
                 *a = byte();
             }
@@ -34,7 +34,7 @@ fn projections_on_real_gpu() -> Result<()> {
                     b[49 + 2 * j] = (b[49 + 2 * j] & 15) | ([0, 0, 0, 2][j] << 4);
                 }
             } else {
-                b[1] = 0x21;
+                b[1] = if block % 5 == 0 { 1 } else { 0x21 };
                 if matches!(k, Kind::Q4K | Kind::Q5K) {
                     b[3] = 0x20;
                 }
@@ -84,7 +84,7 @@ fn projections_on_real_gpu() -> Result<()> {
             for (i, got) in result.iter().enumerate() {
                 let first = ((i / 3) % 2) * 64;
                 for (cpu, gpu) in expected[i % 8][first..first + 64].iter().zip(got) {
-                    assert!((cpu - gpu).abs() <= 1e-5 * (1. + cpu.abs()));
+                    assert_eq!(cpu, gpu, "IQ expert batch job {i}");
                 }
             }
         }
@@ -96,10 +96,7 @@ fn projections_on_real_gpu() -> Result<()> {
             {
                 assert_eq!(output.len(), exp.len());
                 for (i, (cpu, gpu)) in exp.iter().zip(output).enumerate() {
-                    assert!(
-                        (cpu - gpu).abs() <= 1e-5 * (1. + cpu.abs()),
-                        "{k:?} job {job_idx} row {i}: {cpu} vs {gpu}"
-                    );
+                    assert_eq!(*cpu, gpu, "{k:?} count {count} job {job_idx} row {i}");
                 }
             }
         }
