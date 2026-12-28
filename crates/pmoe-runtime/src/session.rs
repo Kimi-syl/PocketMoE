@@ -35,7 +35,7 @@ impl Session {
         let tokenizer = Tokenizer::load(model.archive())?;
         let seq = Sequence::new(capacity)?;
         let checkpoint = if let Some(dir) = checkpoint {
-            let id = model.archive().session_identity(&model.ple.table)?;
+            let id = model.ple.table.identity(model.archive())?;
             Some(Checkpoint::new(dir, id))
         } else {
             None

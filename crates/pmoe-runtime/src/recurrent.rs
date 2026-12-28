@@ -164,7 +164,7 @@ impl Delta {
     }
 }
 pub struct Ple {
-    pub(crate) table: Archive,
+    pub(crate) table: pmoe_format::ple::Table,
     multipliers: [u64; 3],
     sizes: [u64; 16],
     offsets: [u64; 16],
@@ -177,12 +177,7 @@ pub struct Ple {
     conv: Vec<f32>,
 }
 impl Ple {
-    pub fn load(a: &Archive, table: Archive) -> Result<Self> {
-        let t = table.tensor("per_layer_token_embd.weight")?;
-        ensure!(
-            t.dims[0] == 128 && t.planes() == 1 && table.int("split.no")? == 1,
-            "expected PLE continuation shard"
-        );
+    pub fn load(a: &Archive, table: pmoe_format::ple::Table) -> Result<Self> {
         fn array<const N: usize>(a: &Archive, key: &str) -> Result<[u64; N]> {
             let v = a.ints(&format!("qwen4exp.ple.{key}"))?;
             ensure!(v.len() == N, "incorrect PLE {key}");
@@ -192,7 +187,9 @@ impl Ple {
         let offsets = array::<16>(a, "head_offsets")?;
         for (s, o) in sizes.iter().zip(offsets) {
             ensure!(
-                *s > 0 && o.checked_add(*s).is_some_and(|end| end <= t.rows() as u64),
+                *s > 0
+                    && o.checked_add(*s)
+                        .is_some_and(|end| end <= table.rows() as u64),
                 "invalid PLE table"
             );
         }
@@ -242,14 +239,12 @@ impl Ple {
         let h2 = a.wrapping_mul(id.into()) ^ b.wrapping_mul(prev.into());
         let h3 = h2 ^ c.wrapping_mul(older.into());
         let mut emb = vec![0.; 2048];
-        let name = "per_layer_token_embd.weight";
-        let kind = self.table.tensor(name)?.kind;
         emb.par_chunks_exact_mut(128)
             .enumerate()
             .try_for_each(|(i, dst)| {
                 let code = if i < 8 { h2 } else { h3 };
                 let row = self.offsets[i] + code % self.sizes[i];
-                kind.decode(&self.table.row(name, row as usize)?, dst)
+                self.table.decode(row as usize, dst)
             })?;
         Ok(emb)
     }

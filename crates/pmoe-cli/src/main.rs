@@ -10,6 +10,14 @@ fn main() -> Result<()> {
             .as_str())
     };
     match get(0)? {
+        "compact-ple" => {
+            ensure!(args.len() == 4, "compact-ple SHARD2 DESTINATION BITS");
+            println!(
+                "Verified {} bytes",
+                pmoe_format::ple::convert(get(1)?, get(2)?, get(3)?.parse()?)?
+            );
+        }
+        "verify-ple" => pmoe_format::ple::verify(get(1)?)?,
         "metadata" => {
             let model = Archive::open(get(1)?)?;
             for (k, v) in model.meta {

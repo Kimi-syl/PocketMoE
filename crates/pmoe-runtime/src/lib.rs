@@ -78,7 +78,7 @@ impl Model {
         );
         let ring = Ring::new(&arch, 40, cache_bytes, workers)?;
         ensure!(ring.capacity() >= 24, "allocate at least 24 expert slots");
-        let ple = Ple::load(&arch, Archive::open(second)?)?;
+        let ple = Ple::load(&arch, pmoe_format::ple::Table::open(second)?)?;
         let mut layers = Vec::new();
         let recurrent = arch.ints("qwen4exp.attention.recurrent_layers")?;
         ensure!(recurrent.len() == 41, "incorrect recurrent schedule");

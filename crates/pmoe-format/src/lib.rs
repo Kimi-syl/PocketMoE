@@ -7,6 +7,7 @@ use std::{
     path::Path,
 };
 mod pack;
+pub mod ple;
 pub use pack::{compare, pack, verify};
 
 pub const ALIGN: u64 = 4096;
@@ -144,8 +145,11 @@ impl Archive {
     /// Cheap session identity using metadata and sample spans, identical for
     /// packed and original weights. Full-file integrity is checked by verify().
     pub fn session_identity(&self, ple: &Archive) -> Result<[u8; 32]> {
+        self.identity(&[self, ple], &[])
+    }
+    fn identity(&self, archives: &[&Archive], suffix: &[u8]) -> Result<[u8; 32]> {
         let mut hash = blake3::Hasher::new();
-        for a in [self, ple] {
+        for a in archives {
             let mut buf = vec![0; 1 << 20];
             let mut remaining = a.header_len;
             let mut at = if a.packed { ALIGN } else { 0 };
@@ -167,6 +171,7 @@ impl Archive {
                 }
             }
         }
+        hash.update(suffix);
         Ok(*hash.finalize().as_bytes())
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
