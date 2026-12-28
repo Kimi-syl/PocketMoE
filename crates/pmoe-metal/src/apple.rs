@@ -222,7 +222,7 @@ pub(super) fn dispatch_moe(
             } else {
                 (std::ptr::null(), std::ptr::null(), 0.0)
             };
-            let sd_bytes = if let Some(s) = shared {
+            let sd_bytes = if shared.is_some() {
                 if same_shared {
                     std::mem::size_of_val(rd)
                 } else {
