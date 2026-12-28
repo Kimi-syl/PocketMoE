@@ -103,5 +103,46 @@ fn projections_on_real_gpu() -> Result<()> {
             .iter()
             .all(|v| v.len() == rows && v.iter().all(|&x| x == 0.))
     );
+    // Measure wall time including activation quantization, submission and readback.
+    // Alternating order limits warm-up bias. CI timing is diagnostic only.
+    for kind in [Kind::Q4K, Kind::Q8_0, Kind::IQ1M] {
+        let rows = 16384;
+        let mut weights = Buffer::new(rows * kind.bytes(2048)?)?;
+        for w in weights.iter_mut() {
+            *w = byte() & 0x3f;
+        }
+        let xs: Vec<Vec<f32>> = (0..4)
+            .map(|_| (0..2048).map(|_| byte() as f32 / 128. - 1.).collect())
+            .collect();
+        let jobs: Vec<_> = xs
+            .iter()
+            .map(|x| Job {
+                buffer: &weights,
+                offset: 0,
+                kind,
+                rows,
+                x,
+            })
+            .collect();
+        let mut times = [vec![], vec![]];
+        for round in 0..10 {
+            for mode in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                for chunk in jobs.chunks(if mode == 0 { 1 } else { 4 }) {
+                    std::hint::black_box(batch(chunk)?);
+                }
+                if round > 0 {
+                    times[mode].push(start.elapsed().as_micros());
+                }
+            }
+        }
+        for t in &mut times {
+            t.sort_unstable();
+        }
+        eprintln!(
+            "projection {kind:?} 16384x2048 median_us serial={} grouped={}",
+            times[0][4], times[1][4]
+        );
+    }
     Ok(())
 }

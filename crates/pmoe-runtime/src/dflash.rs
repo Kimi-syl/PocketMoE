@@ -135,13 +135,20 @@ impl Block {
             context: VecDeque::new(),
         })
     }
-    fn kv(&self, x: &[f32], pos: usize) -> Pair {
-        let mut k = self.k.mv(x);
-        for row in k.chunks_exact_mut(128) {
-            norm(row, &self.k_gamma);
-            rotate(row, pos, 128, 1e7);
-        }
-        Pair { k, v: self.v.mv(x) }
+    fn kv_batch(&self, xs: &[Vec<f32>], pos: usize) -> Vec<Pair> {
+        self.k
+            .many(xs)
+            .into_iter()
+            .zip(self.v.many(xs))
+            .enumerate()
+            .map(|(i, (mut k, v))| {
+                for row in k.chunks_exact_mut(128) {
+                    norm(row, &self.k_gamma);
+                    rotate(row, pos + i, 128, 1e7);
+                }
+                Pair { k, v }
+            })
+            .collect()
     }
     fn run(&self, h: &mut [Vec<f32>], pos: usize) {
         let mut x = h.to_vec();
@@ -150,11 +157,7 @@ impl Block {
         }
         let coeff: Vec<_> = x.iter().map(|r| self.attn.proj.mv(r)).collect();
         let x = self.attn.apply(&x, &coeff, 0);
-        let noise: Vec<_> = x
-            .iter()
-            .enumerate()
-            .map(|(i, r)| self.kv(r, pos + i))
-            .collect();
+        let noise = self.kv_batch(&x, pos);
         let outputs: Vec<_> = self
             .q
             .many(&x)
@@ -312,11 +315,12 @@ impl Draft {
                 }
             }
         })?;
-        self.push_features(&features);
+        self.push_features(&[features])?;
         Ok(y)
     }
     pub fn propose(&self, m: &Model, anchor: u32, n: usize) -> Result<Vec<u32>> {
         ensure!((1..=6).contains(&n), "invalid draft length");
+        let failures = pmoe_metal::failures();
         let embedding = |id: u32| -> Result<Vec<f32>> {
             let k = "token_embd.weight";
             let mut r = vec![0.; 2048];
@@ -336,7 +340,6 @@ impl Draft {
         for row in &mut h[1..] {
             norm(row, &self.gamma);
         }
-        let failures = pmoe_metal::failures();
         let scores_batch = m.output.many(&h[1..]);
         ensure!(
             pmoe_metal::failures() == failures,
@@ -381,9 +384,7 @@ impl Draft {
                 }
             }
         })?;
-        for feat in &features {
-            self.push_features(feat);
-        }
+        self.push_features(&features)?;
         if !logits {
             return Ok(vec![]);
         }
@@ -391,16 +392,26 @@ impl Draft {
         seq.next_greedy = Some(greedy(&scores)?);
         Ok(scores)
     }
-    fn push_features(&mut self, features: &[f32]) {
-        let mut encoded = self.encoder.mv(features);
-        norm(&mut encoded, &self.enc_norm);
-        for block in &mut self.blocks {
-            if block.context.len() == SWA {
-                block.context.pop_front();
-            }
-            block.context.push_back(block.kv(&encoded, self.pos));
+    fn push_features(&mut self, features: &[Vec<f32>]) -> Result<()> {
+        let failures = pmoe_metal::failures();
+        let mut encoded = self.encoder.many(features);
+        for row in &mut encoded {
+            norm(row, &self.enc_norm);
         }
-        self.pos += 1;
+        for block in &mut self.blocks {
+            for pair in block.kv_batch(&encoded, self.pos) {
+                if block.context.len() == SWA {
+                    block.context.pop_front();
+                }
+                block.context.push_back(pair);
+            }
+        }
+        self.pos += features.len();
+        ensure!(
+            pmoe_metal::failures() == failures,
+            "draft KV projection failed"
+        );
+        Ok(())
     }
     /// Batched greedy verification: evaluate anchor + drafted tokens together
     /// across all 40 layers (deduplicating expert I/O per layer), lazily score
@@ -474,9 +485,7 @@ impl Draft {
             m.rollback_batch(seq, base_pos, accepted_count, b, &self.trace);
         }
         seq.next_greedy = Some(next);
-        for feat in &features[..accepted_count] {
-            self.push_features(feat);
-        }
+        self.push_features(&features[..accepted_count])?;
         let hits: usize = m.metrics.iter().map(|l| l.cache_hits).sum();
         let reqs: usize = m.metrics.iter().map(|l| l.requests as usize).sum();
         self.policy
