@@ -40,6 +40,11 @@ impl Guard<'_> {
     }
 }
 impl Lease {
+    /// Nonblocking scheduling hint. Consumers must still call ready/read
+    /// to propagate an I/O error and hold the slot while using its bytes.
+    pub fn is_ready(&self) -> bool {
+        self.slot.content.try_lock().is_ok_and(|data| data.ready)
+    }
     pub fn ready(&self) -> Result<Guard<'_>> {
         let data = self.slot.content.lock().unwrap();
         let data = self.slot.ready.wait_while(data, |d| !d.ready).unwrap();

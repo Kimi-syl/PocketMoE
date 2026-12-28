@@ -235,7 +235,7 @@ impl Moe {
     }
     fn gpu_experts_batch(
         &self,
-        leases: &[pmoe_cache::Lease],
+        leases: &[&pmoe_cache::Lease],
         pairs: &[(usize, usize)],
         xs: &[Vec<f32>],
     ) -> Result<(Vec<Vec<f32>>, u64)> {
@@ -357,6 +357,9 @@ impl Moe {
                 let mut seen = [false; 256];
                 let mut prefetched_count = 0usize;
                 for x in xs {
+                    if prefetched_count == 16 {
+                        break;
+                    }
                     for id in top(&layer.router.mv(x), 8) {
                         if !seen[id] && prefetched_count < 16 {
                             seen[id] = true;
@@ -370,20 +373,51 @@ impl Moe {
             }
             let compute_routed = || -> Result<(Vec<(usize, usize, Vec<f32>)>, u64)> {
                 if use_metal {
+                    // Let a late, single-use expert finish on CPU while Metal
+                    // processes the resident group. Never split a reused expert.
+                    let late = if chunk.len() >= 16 {
+                        single_late(
+                            leases
+                                .iter()
+                                .zip(chunk)
+                                .map(|(l, (_, uses))| (l.is_ready(), uses.len())),
+                        )
+                    } else {
+                        None
+                    };
+                    let mut gpu = Vec::new();
                     let mut pairs = Vec::new();
                     let mut targets = Vec::new();
                     for (u_idx, (_, uses)) in chunk.iter().enumerate() {
+                        if Some(u_idx) == late {
+                            continue;
+                        }
                         for &(t, slot_pos) in uses {
-                            pairs.push((u_idx, t));
+                            pairs.push((gpu.len(), t));
                             targets.push((t, slot_pos));
                         }
+                        gpu.push(&leases[u_idx]);
                     }
-                    let (outs, read_us) = self.gpu_experts_batch(&leases, &pairs, xs)?;
-                    let mapped = targets
+                    let run_gpu = || self.gpu_experts_batch(&gpu, &pairs, xs);
+                    let (gpu_result, cpu_result) = if let Some(u) = late {
+                        let (t, slot) = chunk[u].1[0];
+                        let (a, b) = rayon::join(run_gpu, || {
+                            leases[u].read(|bytes| (t, slot, self.expert(&xs[t], bytes)))
+                        });
+                        (a, Some(b?))
+                    } else {
+                        (run_gpu(), None)
+                    };
+                    let (outs, mut read_us) = gpu_result?;
+                    let mut mapped: Vec<_> = targets
                         .into_iter()
                         .zip(outs)
                         .map(|((t, slot_pos), v)| (t, slot_pos, v))
                         .collect();
+                    if let Some((row, io)) = cpu_result {
+                        mapped.push(row);
+                        read_us += io.as_micros() as u64;
+                    }
                     return Ok((mapped, read_us));
                 }
                 let per_expert: Vec<(Vec<(usize, usize, Vec<f32>)>, u64)> = leases
@@ -434,5 +468,37 @@ impl Moe {
             ys.push(y);
         }
         Ok(ys)
+    }
+}
+
+fn single_late(states: impl Iterator<Item = (bool, usize)>) -> Option<usize> {
+    let mut late = None;
+    for (i, (ready, uses)) in states.enumerate() {
+        if !ready {
+            if uses != 1 || late.is_some() {
+                return None;
+            }
+            late = Some(i);
+        }
+    }
+    late
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn split_only_one_pending_single_use_expert() {
+        assert_eq!(
+            single_late([(true, 2), (false, 1), (true, 1)].into_iter()),
+            Some(1)
+        );
+        for states in [
+            [(true, 1), (true, 1)],
+            [(true, 1), (false, 2)],
+            [(false, 1), (false, 1)],
+        ] {
+            assert_eq!(single_late(states.into_iter()), None);
+        }
     }
 }

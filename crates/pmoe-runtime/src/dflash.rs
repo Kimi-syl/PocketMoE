@@ -12,6 +12,7 @@ const SWA: usize = 2048;
 pub struct DraftPolicy {
     limit: Option<usize>,
     adaptive: usize,
+    timing: DecodeTiming,
     acceptance: f32,
     hit_rate: f32,
     pub proposed: usize,
@@ -23,6 +24,7 @@ impl Default for DraftPolicy {
         Self {
             limit: None,
             adaptive: 2,
+            timing: DecodeTiming::default(),
             acceptance: 0.5,
             hit_rate: 0.5,
             proposed: 0,
@@ -60,6 +62,45 @@ impl DraftPolicy {
             self.adaptive = (self.adaptive + 1).min(6);
         } else if usefulness < 0.37 {
             self.adaptive = (self.adaptive - 1).max(1);
+        }
+    }
+}
+// Compare elapsed time per emitted token, including failed guesses and rollback.
+// Periodic probes let a new phase (e.g. a tool call) re-enable speculation.
+#[derive(Debug, Default)]
+struct DecodeTiming {
+    direct_us: f64,
+    draft_us: f64,
+    draft_samples: u32,
+    direct_left: u32,
+}
+impl DecodeTiming {
+    fn direct(&self) -> bool {
+        self.direct_us == 0. || self.direct_left > 0
+    }
+    fn record(&mut self, speculative: bool, elapsed: f64, emitted: usize) {
+        let per_token = elapsed.max(1.) / emitted as f64;
+        let avg = if speculative {
+            &mut self.draft_us
+        } else {
+            &mut self.direct_us
+        };
+        *avg = if *avg == 0. {
+            per_token
+        } else {
+            0.75 * *avg + 0.25 * per_token
+        };
+        if !speculative {
+            self.direct_left = self.direct_left.saturating_sub(1);
+            return;
+        }
+        self.draft_samples += 1;
+        if self.draft_samples >= 3 && self.draft_us > self.direct_us * 1.1 {
+            self.direct_left = 12;
+            self.draft_us = 0.;
+            self.draft_samples = 0;
+        } else if self.draft_samples.is_multiple_of(16) {
+            self.direct_left = 1;
         }
     }
 }
@@ -293,6 +334,7 @@ impl Draft {
         })
     }
     pub fn reset(&mut self, pos: usize) {
+        self.policy.timing = DecodeTiming::default();
         self.pos = pos;
         for b in &mut self.blocks {
             b.context.clear();
@@ -430,14 +472,21 @@ impl Draft {
         if seq.pos() != self.pos {
             self.reset(seq.pos());
         }
+        let started = std::time::Instant::now();
+        let adaptive = self.policy.limit.is_none();
         let n = self
             .policy
             .length()
             .min(limit - 1)
             .min(seq.capacity() - seq.pos() - 1);
-        if n == 0 {
+        if n == 0 || (adaptive && self.policy.timing.direct()) {
             let logits = self.target_step(m, seq, anchor, true)?;
             let next = greedy(&logits)?;
+            if adaptive {
+                self.policy
+                    .timing
+                    .record(false, started.elapsed().as_secs_f64() * 1e6, 1);
+            }
             return Ok((vec![anchor], next));
         }
         let guesses = self.propose(m, anchor, n)?;
@@ -491,6 +540,11 @@ impl Draft {
         let reqs: usize = m.metrics.iter().map(|l| l.requests as usize).sum();
         self.policy
             .observe(accepted_count - 1, guesses.len(), hits, reqs);
+        if adaptive {
+            self.policy
+                .timing
+                .record(true, started.elapsed().as_secs_f64() * 1e6, accepted_count);
+        }
         Ok((verified, next))
     }
 }
@@ -498,6 +552,25 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timing_cools_down_and_rechecks() {
+        let mut t = DecodeTiming::default();
+        assert!(t.direct());
+        t.record(false, 100., 1);
+        for _ in 0..3 {
+            assert!(!t.direct());
+            t.record(true, 300., 2);
+        }
+        for _ in 0..12 {
+            assert!(t.direct());
+            t.record(false, 100., 1);
+        }
+        for _ in 0..16 {
+            assert!(!t.direct());
+            t.record(true, 200., 3);
+        }
+        assert!(t.direct());
+    }
     #[test]
     fn policy_tracks_reuse_and_limits() {
         let mut policy = DraftPolicy::default();
