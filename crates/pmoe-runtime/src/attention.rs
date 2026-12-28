@@ -228,9 +228,8 @@ impl Qsa {
     }
     pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Result<Vec<f32>> {
         let pos = seq.pos();
-        let [q, k, v] =
-            Matrix::group([&self.q, &self.k, &self.v], &[x]).map(|mut rows| rows.pop().unwrap());
-        let ik = self.ik.mv(x);
+        let [q, k, v, ik] = Matrix::group([&self.q, &self.k, &self.v, &self.ik], &[x])
+            .map(|mut rows| rows.pop().unwrap());
         let y = self.attend_one(x, q, k, v, &ik, seq, slot, pos)?;
         Ok(self.out.mv(&y))
     }
@@ -242,8 +241,7 @@ impl Qsa {
         base_pos: usize,
     ) -> Result<Vec<Vec<f32>>> {
         let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-        let [qs, ks, vs] = Matrix::group([&self.q, &self.k, &self.v], &refs);
-        let iks = self.ik.mv_batch(&refs);
+        let [qs, ks, vs, iks] = Matrix::group([&self.q, &self.k, &self.v, &self.ik], &refs);
         let mut ys = Vec::with_capacity(xs.len());
         for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
             ys.push(self.attend_one(&xs[i], q, k, v, ik, seq, slot, base_pos + i)?);

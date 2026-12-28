@@ -198,10 +198,21 @@ impl Block {
         }
         let coeff = self.attn.proj.many(&x);
         let x = self.attn.apply(&x, &coeff, 0);
-        let noise = self.kv_batch(&x, pos);
-        let outputs: Vec<_> = self
-            .q
-            .many(&x)
+        let x_refs: Vec<&[f32]> = x.iter().map(Vec::as_slice).collect();
+        let [queries, keys, values] = Matrix::group([&self.q, &self.k, &self.v], &x_refs);
+        let noise: Vec<Pair> = keys
+            .into_iter()
+            .zip(values)
+            .enumerate()
+            .map(|(i, (mut k, v))| {
+                for row in k.chunks_exact_mut(128) {
+                    norm(row, &self.k_gamma);
+                    rotate(row, pos + i, 128, 1e7);
+                }
+                Pair { k, v }
+            })
+            .collect();
+        let outputs: Vec<_> = queries
             .into_iter()
             .enumerate()
             .map(|(i, mut query)| {

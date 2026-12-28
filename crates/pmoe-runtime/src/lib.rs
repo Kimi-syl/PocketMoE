@@ -138,53 +138,71 @@ impl Model {
         let mut h = x.repeat(4);
         self.metrics.clear();
         let failures = pmoe_metal::failures();
-        for (i, l) in self.layers.iter().enumerate() {
-            let metal_start = pmoe_metal::gpu_ns();
-            let start = Instant::now();
-            let mut metrics = LayerMetrics {
-                layer: i,
-                ..Default::default()
-            };
-            if i == 1 {
-                let emb = self.ple.rows(seq.tokens(), id)?;
-                self.ple.forward(&mut h, seq, &emb);
-            }
-            let (mixed, inject) = l.attn_mix.mix(&h);
-            let y = match &l.attn {
-                Attention::Delta(d) => d.forward(&mixed, seq, i - i / 4),
-                Attention::Sparse(a) => a.forward(&mixed, seq, i / 4)?,
-            };
-            combine(&mut h, &y, &inject);
-            let (input, inject) = l.ffn_mix.mix(&h);
-            let next = if self.prefetch {
-                self.layers.get(i + 1).map(|l| &l.moe)
-            } else {
-                None
-            };
-            let y = l.moe.forward(&input, &mut self.ring, next, &mut metrics)?;
-            combine(&mut h, &y, &inject);
-            metrics.total_us = start.elapsed().as_micros() as u64;
-            metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
-            #[cfg(target_os = "ios")]
-            {
-                unsafe extern "C" {
-                    fn os_proc_available_memory() -> usize;
+        let (ple_prev, ple_older) = self.ple.history_pair(seq.tokens());
+        let ple_ref = &self.ple;
+        let layers = &self.layers;
+        let ring = &mut self.ring;
+        let metrics_out = &mut self.metrics;
+        let totals = &mut self.totals;
+        let prefetch = self.prefetch;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut ple_job =
+                Some(scope.spawn(move || ple_ref.rows_from_pair(ple_prev, ple_older, id)));
+            for (i, l) in layers.iter().enumerate() {
+                let metal_start = pmoe_metal::gpu_ns();
+                let start = Instant::now();
+                let mut metrics = LayerMetrics {
+                    layer: i,
+                    ..Default::default()
+                };
+                if i == 1 {
+                    let emb = ple_job
+                        .take()
+                        .unwrap()
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("PLE prefetch worker panicked"))??;
+                    ple_ref.forward(&mut h, seq, &emb);
                 }
-                // SAFETY: Apple's process memory query has no arguments.
-                metrics.free_bytes = unsafe { os_proc_available_memory() };
+                let (mixed, inject) = l.attn_mix.mix(&h);
+                let y = match &l.attn {
+                    Attention::Delta(d) => d.forward(&mixed, seq, i - i / 4),
+                    Attention::Sparse(a) => a.forward(&mixed, seq, i / 4)?,
+                };
+                combine(&mut h, &y, &inject);
+                let next = if prefetch {
+                    layers.get(i + 1).map(|l| &l.moe)
+                } else {
+                    None
+                };
+                let (input, inject, pre_logits) = l.ffn_mix.mix_for_moe(&h, &l.moe, next);
+                let y = l
+                    .moe
+                    .forward_with_logits(&input, ring, next, pre_logits, &mut metrics)?;
+                combine(&mut h, &y, &inject);
+                metrics.total_us = start.elapsed().as_micros() as u64;
+                metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
+                #[cfg(target_os = "ios")]
+                {
+                    unsafe extern "C" {
+                        fn os_proc_available_memory() -> usize;
+                    }
+                    // SAFETY: Apple's process memory query has no arguments.
+                    metrics.free_bytes = unsafe { os_proc_available_memory() };
+                }
+                let total = &mut totals[i];
+                total.requests += metrics.requests;
+                total.free_bytes = metrics.free_bytes;
+                total.total_us += metrics.total_us;
+                total.read_us += metrics.read_us;
+                total.metal_us += metrics.metal_us;
+                total.cache_hits += metrics.cache_hits;
+                total.prefetched += metrics.prefetched;
+                total.prefetch_hits += metrics.prefetch_hits;
+                metrics_out.push(metrics);
+                observe(i, &h);
             }
-            let total = &mut self.totals[i];
-            total.requests += metrics.requests;
-            total.free_bytes = metrics.free_bytes;
-            total.total_us += metrics.total_us;
-            total.read_us += metrics.read_us;
-            total.metal_us += metrics.metal_us;
-            total.cache_hits += metrics.cache_hits;
-            total.prefetched += metrics.prefetched;
-            total.prefetch_hits += metrics.prefetch_hits;
-            self.metrics.push(metrics);
-            observe(i, &h);
-        }
+            Ok(())
+        })?;
         ensure!(
             pmoe_metal::failures() == failures,
             "Metal matrix dispatch failed"
@@ -242,68 +260,89 @@ impl Model {
         }
         self.metrics.clear();
         let failures = pmoe_metal::failures();
-        for (i, l) in self.layers.iter().enumerate() {
-            let metal_start = pmoe_metal::gpu_ns();
-            let start = Instant::now();
-            let mut metrics = LayerMetrics {
-                layer: i,
-                ..Default::default()
-            };
-            if i == 1 {
-                for (t, h) in hs.iter_mut().enumerate() {
-                    let emb = self.ple.rows_for_batch(seq.tokens(), ids, t)?;
-                    let rec = trace
-                        .as_deref_mut()
-                        .and_then(|tr| (t < save).then(|| &mut tr.ple[t]));
-                    self.ple.forward_record(h, seq, &emb, rec);
+        let (ple_prev, ple_older) = self.ple.history_pair(seq.tokens());
+        let ple_ref = &self.ple;
+        let layers = &self.layers;
+        let ring = &mut self.ring;
+        let metrics_out = &mut self.metrics;
+        let totals = &mut self.totals;
+        let prefetch = self.prefetch;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut ple_job =
+                Some(scope.spawn(move || ple_ref.rows_batch_from_pair(ple_prev, ple_older, ids)));
+            for (i, l) in layers.iter().enumerate() {
+                let metal_start = pmoe_metal::gpu_ns();
+                let start = Instant::now();
+                let mut metrics = LayerMetrics {
+                    layer: i,
+                    ..Default::default()
+                };
+                if i == 1 {
+                    let embs = ple_job
+                        .take()
+                        .unwrap()
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("PLE prefetch worker panicked"))??;
+                    ple_ref.forward_batch(
+                        &mut hs,
+                        seq,
+                        &embs,
+                        trace.as_deref_mut().map(|tr| &mut tr.ple),
+                    );
                 }
-            }
-            let (mixed, attn_injects) = l.attn_mix.mix_batch(&hs);
-            let attn_ys = match &l.attn {
-                Attention::Delta(d) => {
-                    let slot = i - i / 4;
-                    let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
-                    d.forward_batch(&mixed, seq, slot, rep)
+                let (mixed, attn_injects) = l.attn_mix.mix_batch(&hs);
+                let attn_ys = match &l.attn {
+                    Attention::Delta(d) => {
+                        let slot = i - i / 4;
+                        let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
+                        d.forward_batch(&mixed, seq, slot, rep)
+                    }
+                    Attention::Sparse(a) => a.forward_batch(&mixed, seq, i / 4, base_pos)?,
+                };
+                for ((h, y), inj) in hs.iter_mut().zip(&attn_ys).zip(&attn_injects) {
+                    combine(h, y, inj);
                 }
-                Attention::Sparse(a) => a.forward_batch(&mixed, seq, i / 4, base_pos)?,
-            };
-            for ((h, y), inj) in hs.iter_mut().zip(&attn_ys).zip(&attn_injects) {
-                combine(h, y, inj);
-            }
-            let (ffn_inputs, ffn_injects) = l.ffn_mix.mix_batch(&hs);
-            let next = if self.prefetch {
-                self.layers.get(i + 1).map(|l| &l.moe)
-            } else {
-                None
-            };
-            let moe_ys = l
-                .moe
-                .forward_batch(&ffn_inputs, &mut self.ring, next, &mut metrics)?;
-            for ((h, y), inj) in hs.iter_mut().zip(&moe_ys).zip(&ffn_injects) {
-                combine(h, y, inj);
-            }
-            metrics.total_us = start.elapsed().as_micros() as u64;
-            metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
-            #[cfg(target_os = "ios")]
-            {
-                unsafe extern "C" {
-                    fn os_proc_available_memory() -> usize;
+                let next = if prefetch {
+                    layers.get(i + 1).map(|l| &l.moe)
+                } else {
+                    None
+                };
+                let (ffn_inputs, ffn_injects, pre_logits) =
+                    l.ffn_mix.mix_for_moe_batch(&hs, &l.moe, next);
+                let moe_ys = l.moe.forward_batch_with_logits(
+                    &ffn_inputs,
+                    ring,
+                    next,
+                    pre_logits,
+                    &mut metrics,
+                )?;
+                for ((h, y), inj) in hs.iter_mut().zip(&moe_ys).zip(&ffn_injects) {
+                    combine(h, y, inj);
                 }
-                // SAFETY: Apple's process memory query has no arguments.
-                metrics.free_bytes = unsafe { os_proc_available_memory() };
+                metrics.total_us = start.elapsed().as_micros() as u64;
+                metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
+                #[cfg(target_os = "ios")]
+                {
+                    unsafe extern "C" {
+                        fn os_proc_available_memory() -> usize;
+                    }
+                    // SAFETY: Apple's process memory query has no arguments.
+                    metrics.free_bytes = unsafe { os_proc_available_memory() };
+                }
+                let total = &mut totals[i];
+                total.requests += metrics.requests;
+                total.free_bytes = metrics.free_bytes;
+                total.total_us += metrics.total_us;
+                total.read_us += metrics.read_us;
+                total.metal_us += metrics.metal_us;
+                total.cache_hits += metrics.cache_hits;
+                total.prefetched += metrics.prefetched;
+                total.prefetch_hits += metrics.prefetch_hits;
+                metrics_out.push(metrics);
+                observe(i, &hs);
             }
-            let total = &mut self.totals[i];
-            total.requests += metrics.requests;
-            total.free_bytes = metrics.free_bytes;
-            total.total_us += metrics.total_us;
-            total.read_us += metrics.read_us;
-            total.metal_us += metrics.metal_us;
-            total.cache_hits += metrics.cache_hits;
-            total.prefetched += metrics.prefetched;
-            total.prefetch_hits += metrics.prefetch_hits;
-            self.metrics.push(metrics);
-            observe(i, &hs);
-        }
+            Ok(())
+        })?;
         ensure!(
             pmoe_metal::failures() == failures,
             "Metal matrix dispatch failed"

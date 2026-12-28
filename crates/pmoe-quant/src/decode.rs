@@ -347,25 +347,54 @@ impl<'a> Input<'a> {
         assert_eq!(row.len() * q, self.x.len() * n);
         match k {
             F32 => {
-                return row
-                    .chunks_exact(4)
-                    .zip(self.x)
-                    .map(|(w, x)| (f32::from_le_bytes(w.try_into().unwrap()) * x) as f64)
-                    .sum::<f64>() as f32;
+                let mut acc = [0f32; 4];
+                let (w_chunks, w_rem) = row.as_chunks::<16>();
+                let (x_chunks, x_rem) = self.x.as_chunks::<4>();
+                for (wc, xc) in w_chunks.iter().zip(x_chunks) {
+                    for c in 0..4 {
+                        let w = f32::from_le_bytes([
+                            wc[4 * c],
+                            wc[4 * c + 1],
+                            wc[4 * c + 2],
+                            wc[4 * c + 3],
+                        ]);
+                        acc[c] += w * xc[c];
+                    }
+                }
+                let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+                for (w, &x) in w_rem.chunks_exact(4).zip(x_rem) {
+                    sum += f32::from_le_bytes(w.try_into().unwrap()) * x;
+                }
+                return sum;
             }
             F16 | BF16 => {
-                return row
-                    .chunks_exact(2)
-                    .zip(&self.rounded)
-                    .map(|(w, x)| {
-                        if k == F16 {
-                            fp(w, 0) * x
-                        } else {
-                            bf16::from_bits(u16at(w, 0)).to_f32() * x
+                let mut acc = [0f32; 4];
+                let (w_chunks, w_rem) = row.as_chunks::<8>();
+                let (x_chunks, x_rem) = self.rounded.as_chunks::<4>();
+                if k == BF16 {
+                    for (wc, xc) in w_chunks.iter().zip(x_chunks) {
+                        for c in 0..4 {
+                            let bits = u16::from_le_bytes([wc[2 * c], wc[2 * c + 1]]);
+                            let w = f32::from_bits((bits as u32) << 16);
+                            acc[c] += w * xc[c];
                         }
-                    })
-                    .map(f64::from)
-                    .sum::<f64>() as f32;
+                    }
+                    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+                    for (w, &x) in w_rem.chunks_exact(2).zip(x_rem) {
+                        sum += f32::from_bits((u16at(w, 0) as u32) << 16) * x;
+                    }
+                    return sum;
+                }
+                for (wc, xc) in w_chunks.iter().zip(x_chunks) {
+                    for c in 0..4 {
+                        acc[c] += fp(wc, 2 * c) * xc[c];
+                    }
+                }
+                let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+                for (w, &x) in w_rem.chunks_exact(2).zip(x_rem) {
+                    sum += fp(w, 0) * x;
+                }
+                return sum;
             }
             _ => {}
         }

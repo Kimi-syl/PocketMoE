@@ -61,6 +61,175 @@ inline float4 read4_d(device const float *x, constant Params &p) {
     );
 }
 
+// ---------- F32 (kind == 0) ----------
+
+kernel void pmoe_f32_1(
+    device const uchar *weights [[buffer(0)]],
+    device const float *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tid / 32) * 4;
+    uint lane = uint(simdLane);
+    if (row0 >= p.rows) return;
+    bool has1 = (row0 + 1) < p.rows;
+    bool has2 = (row0 + 2) < p.rows;
+    bool has3 = (row0 + 3) < p.rows;
+    device const uchar *base0 = weights + p.offset + row0 * p.stride;
+    device const uchar *base1 = base0 + p.stride;
+    device const uchar *base2 = base1 + p.stride;
+    device const uchar *base3 = base2 + p.stride;
+    float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint vecs = p.cols / 4;
+    for (uint i = lane; i < vecs; i += 32) {
+        float4 xv = ((device const float4 *)activation)[i];
+        a0 = fma(((device const float4 *)base0)[i], xv, a0);
+        if (has1) a1 = fma(((device const float4 *)base1)[i], xv, a1);
+        if (has2) a2 = fma(((device const float4 *)base2)[i], xv, a2);
+        if (has3) a3 = fma(((device const float4 *)base3)[i], xv, a3);
+    }
+    float t0 = simd_sum(a0.x + a0.y + a0.z + a0.w);
+    float t1 = has1 ? simd_sum(a1.x + a1.y + a1.z + a1.w) : 0.0f;
+    float t2 = has2 ? simd_sum(a2.x + a2.y + a2.z + a2.w) : 0.0f;
+    float t3 = has3 ? simd_sum(a3.x + a3.y + a3.z + a3.w) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1] = t1;
+        if (has2) out[row0 + 2] = t2;
+        if (has3) out[row0 + 3] = t3;
+    }
+}
+
+kernel void pmoe_f32_n(
+    device const uchar *weights [[buffer(0)]],
+    device const float *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint row = tid / 32, lane = uint(simdLane);
+    if (row >= p.rows) return;
+    device const float4 *w = (device const float4 *)(weights + p.offset + row * p.stride);
+    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    uint vecs = p.cols / 4;
+    uint qVecStep = p.qStep / 4;
+    device const float4 *x0 = (device const float4 *)activation;
+    device const float4 *x1 = x0 + qVecStep;
+    device const float4 *x2 = x0 + min(2u, p.tokens - 1) * qVecStep;
+    device const float4 *x3 = x0 + min(3u, p.tokens - 1) * qVecStep;
+    for (uint i = lane; i < vecs; i += 32) {
+        float4 wv = w[i];
+        acc0 = fma(wv, x0[i], acc0);
+        acc1 = fma(wv, x1[i], acc1);
+        acc2 = fma(wv, x2[i], acc2);
+        acc3 = fma(wv, x3[i], acc3);
+    }
+    float4 total = simd_sum(float4(
+        acc0.x + acc0.y + acc0.z + acc0.w,
+        acc1.x + acc1.y + acc1.z + acc1.w,
+        acc2.x + acc2.y + acc2.z + acc2.w,
+        acc3.x + acc3.y + acc3.z + acc3.w
+    ));
+    if (lane == 0) {
+        for (uint t = 0; t < p.tokens; ++t) out[t * p.oStep + row] = total[t];
+    }
+}
+
+// ---------- BF16 (kind == 30) ----------
+
+inline float4 bf16_to_f32x4(ushort4 raw) {
+    uint4 bits = uint4(raw) << 16;
+    return as_type<float4>(bits);
+}
+
+inline float4 round_bf16x4(float4 v) {
+    uint4 u = as_type<uint4>(v);
+    uint4 lsb = (u >> 16) & 1u;
+    return as_type<float4>((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+kernel void pmoe_bf16_1(
+    device const uchar *weights [[buffer(0)]],
+    device const float *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tid / 32) * 4;
+    uint lane = uint(simdLane);
+    if (row0 >= p.rows) return;
+    bool has1 = (row0 + 1) < p.rows;
+    bool has2 = (row0 + 2) < p.rows;
+    bool has3 = (row0 + 3) < p.rows;
+    device const uchar *base0 = weights + p.offset + row0 * p.stride;
+    device const uchar *base1 = base0 + p.stride;
+    device const uchar *base2 = base1 + p.stride;
+    device const uchar *base3 = base2 + p.stride;
+    float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint vecs = p.cols / 4;
+    for (uint i = lane; i < vecs; i += 32) {
+        float4 xv = round_bf16x4(((device const float4 *)activation)[i]);
+        a0 = fma(bf16_to_f32x4(((device const ushort4 *)base0)[i]), xv, a0);
+        if (has1) a1 = fma(bf16_to_f32x4(((device const ushort4 *)base1)[i]), xv, a1);
+        if (has2) a2 = fma(bf16_to_f32x4(((device const ushort4 *)base2)[i]), xv, a2);
+        if (has3) a3 = fma(bf16_to_f32x4(((device const ushort4 *)base3)[i]), xv, a3);
+    }
+    float t0 = simd_sum(a0.x + a0.y + a0.z + a0.w);
+    float t1 = has1 ? simd_sum(a1.x + a1.y + a1.z + a1.w) : 0.0f;
+    float t2 = has2 ? simd_sum(a2.x + a2.y + a2.z + a2.w) : 0.0f;
+    float t3 = has3 ? simd_sum(a3.x + a3.y + a3.z + a3.w) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1] = t1;
+        if (has2) out[row0 + 2] = t2;
+        if (has3) out[row0 + 3] = t3;
+    }
+}
+
+kernel void pmoe_bf16_n(
+    device const uchar *weights [[buffer(0)]],
+    device const float *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint row = tid / 32, lane = uint(simdLane);
+    if (row >= p.rows) return;
+    device const ushort4 *w = (device const ushort4 *)(weights + p.offset + row * p.stride);
+    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    uint vecs = p.cols / 4;
+    uint qVecStep = p.qStep / 4;
+    device const float4 *x0 = (device const float4 *)activation;
+    device const float4 *x1 = x0 + qVecStep;
+    device const float4 *x2 = x0 + min(2u, p.tokens - 1) * qVecStep;
+    device const float4 *x3 = x0 + min(3u, p.tokens - 1) * qVecStep;
+    for (uint i = lane; i < vecs; i += 32) {
+        float4 wv = bf16_to_f32x4(w[i]);
+        acc0 = fma(wv, round_bf16x4(x0[i]), acc0);
+        acc1 = fma(wv, round_bf16x4(x1[i]), acc1);
+        acc2 = fma(wv, round_bf16x4(x2[i]), acc2);
+        acc3 = fma(wv, round_bf16x4(x3[i]), acc3);
+    }
+    float4 total = simd_sum(float4(
+        acc0.x + acc0.y + acc0.z + acc0.w,
+        acc1.x + acc1.y + acc1.z + acc1.w,
+        acc2.x + acc2.y + acc2.z + acc2.w,
+        acc3.x + acc3.y + acc3.z + acc3.w
+    ));
+    if (lane == 0) {
+        for (uint t = 0; t < p.tokens; ++t) out[t * p.oStep + row] = total[t];
+    }
+}
+
 // ---------- Q8_0 (kind == 8) ----------
 
 kernel void pmoe_q8_0_1(
@@ -72,13 +241,17 @@ kernel void pmoe_q8_0_1(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row0 = (tid / 32) * 2;
+    uint row0 = (tid / 32) * 4;
     uint lane = uint(simdLane);
     if (row0 >= p.rows) return;
     bool has1 = (row0 + 1) < p.rows;
+    bool has2 = (row0 + 2) < p.rows;
+    bool has3 = (row0 + 3) < p.rows;
     device const uchar *base0 = weights + p.offset + row0 * p.stride;
     device const uchar *base1 = base0 + p.stride;
-    float total0 = 0.0f, total1 = 0.0f;
+    device const uchar *base2 = base1 + p.stride;
+    device const uchar *base3 = base2 + p.stride;
+    float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
     uint blocks = p.cols / 32;
     for (uint i = 0; i < blocks; ++i) {
         int x = int(activation[32 * i + lane]);
@@ -91,10 +264,22 @@ kernel void pmoe_q8_0_1(
             int z1 = simd_sum(int(as_type<char>(b1[lane + 2])) * x);
             total1 = fma(scale16(b1) * sc, float(z1), total1);
         }
+        if (has2) {
+            device const uchar *b2 = base2 + 34 * i;
+            int z2 = simd_sum(int(as_type<char>(b2[lane + 2])) * x);
+            total2 = fma(scale16(b2) * sc, float(z2), total2);
+        }
+        if (has3) {
+            device const uchar *b3 = base3 + 34 * i;
+            int z3 = simd_sum(int(as_type<char>(b3[lane + 2])) * x);
+            total3 = fma(scale16(b3) * sc, float(z3), total3);
+        }
     }
     if (lane == 0) {
         out[row0] = total0;
         if (has1) out[row0 + 1] = total1;
+        if (has2) out[row0 + 2] = total2;
+        if (has3) out[row0 + 3] = total3;
     }
 }
 
@@ -167,13 +352,17 @@ kernel void pmoe_q4k_1(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row0 = (tid / 32) * 2;
+    uint row0 = (tid / 32) * 4;
     uint lane = uint(simdLane);
     if (row0 >= p.rows) return;
     bool has1 = (row0 + 1) < p.rows;
+    bool has2 = (row0 + 2) < p.rows;
+    bool has3 = (row0 + 3) < p.rows;
     device const uchar *base0 = weights + p.offset + row0 * p.stride;
     device const uchar *base1 = base0 + p.stride;
-    float total0 = 0.0f, total1 = 0.0f;
+    device const uchar *base2 = base1 + p.stride;
+    device const uchar *base3 = base2 + p.stride;
+    float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
     uint blocks = p.cols / 256;
     for (uint i = 0; i < blocks; ++i) {
         device const char *xa = activation + i * 256 + lane;
@@ -181,13 +370,15 @@ kernel void pmoe_q4k_1(
         for (uint g = 0; g < 8; ++g) q[g] = int(xa[g * 32]);
         float sc = scales[i];
         total0 += q4k_block_row(base0 + i * 144, lane, sc, q);
-        if (has1) {
-            total1 += q4k_block_row(base1 + i * 144, lane, sc, q);
-        }
+        if (has1) total1 += q4k_block_row(base1 + i * 144, lane, sc, q);
+        if (has2) total2 += q4k_block_row(base2 + i * 144, lane, sc, q);
+        if (has3) total3 += q4k_block_row(base3 + i * 144, lane, sc, q);
     }
     if (lane == 0) {
         out[row0] = total0;
         if (has1) out[row0 + 1] = total1;
+        if (has2) out[row0 + 2] = total2;
+        if (has3) out[row0 + 3] = total3;
     }
 }
 
@@ -260,13 +451,17 @@ kernel void pmoe_q5k_1(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row0 = (tid / 32) * 2;
+    uint row0 = (tid / 32) * 4;
     uint lane = uint(simdLane);
     if (row0 >= p.rows) return;
     bool has1 = (row0 + 1) < p.rows;
+    bool has2 = (row0 + 2) < p.rows;
+    bool has3 = (row0 + 3) < p.rows;
     device const uchar *base0 = weights + p.offset + row0 * p.stride;
     device const uchar *base1 = base0 + p.stride;
-    float total0 = 0.0f, total1 = 0.0f;
+    device const uchar *base2 = base1 + p.stride;
+    device const uchar *base3 = base2 + p.stride;
+    float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
     uint blocks = p.cols / 256;
     for (uint i = 0; i < blocks; ++i) {
         device const char *xa = activation + i * 256 + lane;
@@ -274,13 +469,15 @@ kernel void pmoe_q5k_1(
         for (uint g = 0; g < 8; ++g) q[g] = int(xa[g * 32]);
         float sc = scales[i];
         total0 += q5k_block_row(base0 + i * 176, lane, sc, q);
-        if (has1) {
-            total1 += q5k_block_row(base1 + i * 176, lane, sc, q);
-        }
+        if (has1) total1 += q5k_block_row(base1 + i * 176, lane, sc, q);
+        if (has2) total2 += q5k_block_row(base2 + i * 176, lane, sc, q);
+        if (has3) total3 += q5k_block_row(base3 + i * 176, lane, sc, q);
     }
     if (lane == 0) {
         out[row0] = total0;
         if (has1) out[row0 + 1] = total1;
+        if (has2) out[row0 + 2] = total2;
+        if (has3) out[row0 + 3] = total3;
     }
 }
 
@@ -351,13 +548,17 @@ kernel void pmoe_iq1m_1(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row0 = (tid / 32) * 2;
+    uint row0 = (tid / 32) * 4;
     uint lane = uint(simdLane);
     if (row0 >= p.rows) return;
     bool has1 = (row0 + 1) < p.rows;
+    bool has2 = (row0 + 2) < p.rows;
+    bool has3 = (row0 + 3) < p.rows;
     device const uchar *base0 = weights + p.offset + row0 * p.stride;
     device const uchar *base1 = base0 + p.stride;
-    float total0 = 0.0f, total1 = 0.0f;
+    device const uchar *base2 = base1 + p.stride;
+    device const uchar *base3 = base2 + p.stride;
+    float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
     uint blocks = p.cols / 256;
     for (uint i = 0; i < blocks; ++i) {
         device const char4 *xv = (device const char4 *)(activation + 256 * i + lane * 8);
@@ -372,10 +573,22 @@ kernel void pmoe_iq1m_1(
             int z1 = simd_sum(iq1m_lane(b1, table, lane, x0, x1, sumx));
             total1 = fma(iq1m_scale(b1) * sc, float(z1), total1);
         }
+        if (has2) {
+            device const uchar *b2 = base2 + i * 56;
+            int z2 = simd_sum(iq1m_lane(b2, table, lane, x0, x1, sumx));
+            total2 = fma(iq1m_scale(b2) * sc, float(z2), total2);
+        }
+        if (has3) {
+            device const uchar *b3 = base3 + i * 56;
+            int z3 = simd_sum(iq1m_lane(b3, table, lane, x0, x1, sumx));
+            total3 = fma(iq1m_scale(b3) * sc, float(z3), total3);
+        }
     }
     if (lane == 0) {
         out[row0] = total0;
         if (has1) out[row0 + 1] = total1;
+        if (has2) out[row0 + 2] = total2;
+        if (has3) out[row0 + 3] = total3;
     }
 }
 
@@ -445,13 +658,17 @@ kernel void pmoe_iq2xxs_1(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row0 = (tid / 32) * 2;
+    uint row0 = (tid / 32) * 4;
     uint lane = uint(simdLane);
     if (row0 >= p.rows) return;
     bool has1 = (row0 + 1) < p.rows;
+    bool has2 = (row0 + 2) < p.rows;
+    bool has3 = (row0 + 3) < p.rows;
     device const uchar *base0 = weights + p.offset + row0 * p.stride;
     device const uchar *base1 = base0 + p.stride;
-    float total0 = 0.0f, total1 = 0.0f;
+    device const uchar *base2 = base1 + p.stride;
+    device const uchar *base3 = base2 + p.stride;
+    float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
     uint blocks = p.cols / 256;
     for (uint i = 0; i < blocks; ++i) {
         device const char4 *xv = (device const char4 *)(activation + 256 * i + lane * 8);
@@ -468,10 +685,24 @@ kernel void pmoe_iq2xxs_1(
             int z1 = simd_sum(dot_char4x2(t0, t1, x0, x1) * mult);
             total1 = fma(scale16(b1) * sc, float(z1), total1);
         }
+        if (has2) {
+            device const uchar *b2 = base2 + i * 66;
+            iq2xxs_weights(b2, table, lane, t0, t1, mult);
+            int z2 = simd_sum(dot_char4x2(t0, t1, x0, x1) * mult);
+            total2 = fma(scale16(b2) * sc, float(z2), total2);
+        }
+        if (has3) {
+            device const uchar *b3 = base3 + i * 66;
+            iq2xxs_weights(b3, table, lane, t0, t1, mult);
+            int z3 = simd_sum(dot_char4x2(t0, t1, x0, x1) * mult);
+            total3 = fma(scale16(b3) * sc, float(z3), total3);
+        }
     }
     if (lane == 0) {
         out[row0] = total0;
         if (has1) out[row0 + 1] = total1;
+        if (has2) out[row0 + 2] = total2;
+        if (has3) out[row0 + 3] = total3;
     }
 }
 

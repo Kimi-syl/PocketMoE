@@ -42,6 +42,97 @@ impl Mixer {
             && self.down.shape.kind == Kind::Q8_0
             && matches!(self.up.shape.kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
     }
+    pub fn mix_for_moe_batch(
+        &self,
+        xs: &[Vec<f32>],
+        cur: &Moe,
+        next: Option<&Moe>,
+    ) -> (
+        Vec<Vec<f32>>,
+        Vec<Vec<f32>>,
+        Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
+    ) {
+        if self.can_fuse_gpu()
+            && !xs.is_empty()
+            && cur.router.shape.kind == Kind::F32
+            && next.is_none_or(|n| n.router.shape.kind == Kind::F32)
+        {
+            let gamma = self.gamma_gpu.as_ref().unwrap();
+            let r0 = Some((&cur.router.data, cur.router.shape.rows()));
+            let r1 = next.map(|n| (&n.router.data, n.router.shape.rows()));
+            let mut mixed = Vec::with_capacity(xs.len());
+            let mut injects = Vec::with_capacity(xs.len());
+            let mut cur_logits = Vec::with_capacity(xs.len());
+            let mut nxt_logits = Vec::with_capacity(if next.is_some() { xs.len() } else { 0 });
+            let mut ok = true;
+            for chunk in xs.chunks(8) {
+                let refs: Vec<&[f32]> = chunk.iter().map(Vec::as_slice).collect();
+                match pmoe_metal::mixer_with_routers(
+                    gamma,
+                    &self.down.data,
+                    self.down.shape.kind,
+                    self.down.shape.rows(),
+                    &self.up.data,
+                    self.up.shape.kind,
+                    r0,
+                    r1,
+                    &refs,
+                ) {
+                    Ok((m, inj, c, n)) => {
+                        mixed.extend(m);
+                        injects.extend(inj);
+                        cur_logits.extend(c);
+                        nxt_logits.extend(n);
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let routed = (cur_logits, next.map(|_| nxt_logits));
+                return (mixed, injects, Some(routed));
+            }
+        }
+        let (mixed, injects) = self.mix_batch(xs);
+        (mixed, injects, None)
+    }
+    pub fn mix_for_moe(
+        &self,
+        x: &[f32],
+        cur: &Moe,
+        next: Option<&Moe>,
+    ) -> (Vec<f32>, Vec<f32>, Option<(Vec<f32>, Option<Vec<f32>>)>) {
+        if self.can_fuse_gpu()
+            && cur.router.shape.kind == Kind::F32
+            && next.is_none_or(|n| n.router.shape.kind == Kind::F32)
+        {
+            let gamma = self.gamma_gpu.as_ref().unwrap();
+            let r0 = Some((&cur.router.data, cur.router.shape.rows()));
+            let r1 = next.map(|n| (&n.router.data, n.router.shape.rows()));
+            if let Ok((mut m, mut inj, mut c, mut n)) = pmoe_metal::mixer_with_routers(
+                gamma,
+                &self.down.data,
+                self.down.shape.kind,
+                self.down.shape.rows(),
+                &self.up.data,
+                self.up.shape.kind,
+                r0,
+                r1,
+                &[x],
+            ) {
+                let nxt = if next.is_some() {
+                    Some(n.remove(0))
+                } else {
+                    None
+                };
+                return (m.remove(0), inj.remove(0), Some((c.remove(0), nxt)));
+            }
+        }
+        let (m, inj) = self.mix(x);
+        (m, inj, None)
+    }
     pub fn mix_batch(&self, xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         if self.can_fuse_gpu() && !xs.is_empty() {
             let gamma = self.gamma_gpu.as_ref().unwrap();
@@ -238,15 +329,23 @@ impl Moe {
         let mut out = pmoe_metal::moe(&[x], &tasks, spec.as_ref())?;
         Ok((out.remove(0), read_us))
     }
-    pub fn forward(
+    pub fn forward_with_logits(
         &self,
         x: &[f32],
         ring: &mut Ring,
         next: Option<&Self>,
+        precomputed: Option<(Vec<f32>, Option<Vec<f32>>)>,
         stats: &mut LayerMetrics,
     ) -> Result<Vec<f32>> {
         ring.begin_layer(self.id);
-        let mut logits = self.router.mv(x);
+        let (mut logits, next_logits) = if let Some(pair) = precomputed {
+            pair
+        } else if let Some(layer) = next {
+            let [mut cur, mut nxt] = Matrix::group([&self.router, &layer.router], &[x]);
+            (cur.pop().unwrap(), Some(nxt.pop().unwrap()))
+        } else {
+            (self.router.mv(x), None)
+        };
         softmax(&mut logits);
         let selected = top(&logits, 8);
         let mut weights: Vec<_> = selected.iter().map(|&i| logits[i]).collect();
@@ -261,15 +360,18 @@ impl Moe {
         stats.requests = leases.len() as u64;
         stats.cache_hits = leases.iter().filter(|l| l.hit).count();
         stats.prefetch_hits = leases.iter().filter(|l| l.predicted).count();
-        if let Some(layer) = next {
-            for id in top(&layer.router.mv(x), 8) {
+        if let (Some(layer), Some(nlogits)) = (next, next_logits) {
+            for id in top(&nlogits, 8) {
                 if ring.prefetch(Key(layer.id, id))? {
                     stats.prefetched += 1;
                 }
             }
         }
-        let use_metal =
-            pmoe_metal::active() && self.weights.iter().all(|t| pmoe_metal::supported(t.kind));
+        let use_metal = pmoe_metal::active()
+            && self
+                .weights
+                .iter()
+                .all(|t| pmoe_metal::supported(t.kind) && t.kind.block().0 >= 32);
         if use_metal && self.weights[0].kind.block().0 == self.weights[1].kind.block().0 {
             let alpha = sigmoid(self.shared_gate.mv(x)[0]);
             if self.can_fuse_shared() && leases.iter().all(|l| l.is_ready()) {
@@ -386,23 +488,37 @@ impl Moe {
     /// Evaluate a verify batch of `B` tokens together: deduplicate active experts,
     /// enqueue all misses concurrently across the I/O pool, evaluate each unique
     /// expert once across its requesting tokens, and sum in deterministic order.
-    pub fn forward_batch(
+    pub fn forward_batch_with_logits(
         &self,
         xs: &[Vec<f32>],
         ring: &mut Ring,
         next: Option<&Self>,
+        precomputed: Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
         stats: &mut LayerMetrics,
     ) -> Result<Vec<Vec<f32>>> {
         let b = xs.len();
         if b == 1 {
-            return Ok(vec![self.forward(&xs[0], ring, next, stats)?]);
+            let single = precomputed.map(|(mut c, n)| (c.remove(0), n.map(|mut v| v.remove(0))));
+            return Ok(vec![
+                self.forward_with_logits(&xs[0], ring, next, single, stats)?,
+            ]);
         }
         ring.begin_layer(self.id);
+        let (router_logits, next_router_logits) = if let Some(pair) = precomputed {
+            pair
+        } else {
+            let x_refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            if let Some(layer) = next {
+                let [cur, nxt] = Matrix::group([&self.router, &layer.router], &x_refs);
+                (cur, Some(nxt))
+            } else {
+                (self.router.mv_batch(&x_refs), None)
+            }
+        };
         let mut weights: Vec<Vec<f32>> = Vec::with_capacity(b);
         // Map unique expert id -> index in `unique` and list of (token_idx, slot_pos 0..8).
         let mut unique: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        for (t, x) in xs.iter().enumerate() {
-            let mut logits = self.router.mv(x);
+        for (t, mut logits) in router_logits.into_iter().enumerate() {
             softmax(&mut logits);
             let sel = top(&logits, 8);
             let mut w: Vec<_> = sel.iter().map(|&i| logits[i]).collect();
@@ -420,8 +536,11 @@ impl Moe {
             weights.push(w);
         }
         let max_pin = ring.capacity().saturating_sub(8).max(8);
-        let use_metal =
-            pmoe_metal::active() && self.weights.iter().all(|t| pmoe_metal::supported(t.kind));
+        let use_metal = pmoe_metal::active()
+            && self
+                .weights
+                .iter()
+                .all(|t| pmoe_metal::supported(t.kind) && t.kind.block().0 >= 32);
         let total_pairs: usize = unique.iter().map(|(_, u)| u.len()).sum();
 
         // Fused GPU fast path for batches up to 8 tokens (DFlash verify + prefill chunks):
@@ -439,14 +558,14 @@ impl Moe {
             stats.requests += leases.len() as u64;
             stats.cache_hits += leases.iter().filter(|l| l.hit).count();
             stats.prefetch_hits += leases.iter().filter(|l| l.predicted).count();
-            if let Some(layer) = next {
+            if let (Some(layer), Some(nxt_list)) = (next, next_router_logits.as_ref()) {
                 let mut seen = [false; 256];
                 let mut prefetched_count = 0usize;
-                for x in xs {
+                for nlogits in nxt_list {
                     if prefetched_count == 16 {
                         break;
                     }
-                    for id in top(&layer.router.mv(x), 8) {
+                    for id in top(nlogits, 8) {
                         if !seen[id] && prefetched_count < 16 {
                             seen[id] = true;
                             if ring.prefetch(Key(layer.id, id))? {
@@ -584,15 +703,15 @@ impl Moe {
             stats.cache_hits += leases.iter().filter(|l| l.hit).count();
             stats.prefetch_hits += leases.iter().filter(|l| l.predicted).count();
             if chunk_idx == 0
-                && let Some(layer) = next
+                && let (Some(layer), Some(nxt_list)) = (next, next_router_logits.as_ref())
             {
                 let mut seen = [false; 256];
                 let mut prefetched_count = 0usize;
-                for x in xs {
+                for nlogits in nxt_list {
                     if prefetched_count == 16 {
                         break;
                     }
-                    for id in top(&layer.router.mv(x), 8) {
+                    for id in top(nlogits, 8) {
                         if !seen[id] && prefetched_count < 16 {
                             seen[id] = true;
                             if ring.prefetch(Key(layer.id, id))? {

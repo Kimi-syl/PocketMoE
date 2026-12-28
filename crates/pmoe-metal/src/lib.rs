@@ -112,7 +112,15 @@ pub struct MoeSharedSpec<'a> {
 pub fn supported(k: Kind) -> bool {
     matches!(
         k,
-        Kind::Q8_0 | Kind::Q4K | Kind::Q5K | Kind::IQ1M | Kind::IQ2XXS | Kind::IQ2XS | Kind::IQ2S
+        Kind::F32
+            | Kind::BF16
+            | Kind::Q8_0
+            | Kind::Q4K
+            | Kind::Q5K
+            | Kind::IQ1M
+            | Kind::IQ2XXS
+            | Kind::IQ2XS
+            | Kind::IQ2S
     )
 }
 pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
@@ -122,7 +130,11 @@ pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     );
     for j in jobs {
         ensure!(
-            supported(j.kind) && j.rows > 0 && !j.x.is_empty() && j.x.len() <= 10240,
+            supported(j.kind)
+                && j.rows > 0
+                && !j.x.is_empty()
+                && j.x.len() <= 10240
+                && (!matches!(j.kind, Kind::F32 | Kind::BF16) || j.x.len().is_multiple_of(4)),
             "unsupported Metal matrix"
         );
         let bytes = j
@@ -171,6 +183,8 @@ pub fn moe(
                 && supported(t.gate_kind)
                 && supported(t.up_kind)
                 && supported(t.down_kind)
+                && t.gate_kind.block().0 >= 32
+                && t.down_kind.block().0 >= 32
                 && t.gate_kind.block().0 == routed_gate_kind.block().0
                 && t.up_kind.block().0 == routed_gate_kind.block().0
                 && (t.down_kind == Kind::Q8_0) == (routed_down_kind == Kind::Q8_0),
@@ -234,6 +248,26 @@ pub fn mixer(
     up_kind: Kind,
     xs: &[&[f32]],
 ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+    let (mixed, inject, _, _) = mixer_with_routers(
+        gamma, down_buf, down_kind, down_rows, up_buf, up_kind, None, None, xs,
+    )?;
+    Ok((mixed, inject))
+}
+
+/// Fused mixer + up to two optional F32 router projections (current + next layer)
+/// reading the combined 2048-dim output directly on GPU in one command buffer.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn mixer_with_routers(
+    gamma: &Buffer,
+    down_buf: &Buffer,
+    down_kind: Kind,
+    down_rows: usize,
+    up_buf: &Buffer,
+    up_kind: Kind,
+    r0: Option<(&Buffer, usize)>,
+    r1: Option<(&Buffer, usize)>,
+    xs: &[&[f32]],
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>)> {
     ensure!(
         active()
             && !xs.is_empty()
@@ -252,9 +286,23 @@ pub fn mixer(
             && up_kind.bytes(256)? * 8192 <= up_buf.len(),
         "mixer matrix outside buffer"
     );
+    if let Some((buf, rows)) = r0 {
+        ensure!(
+            rows > 0 && rows * 2048 * 4 <= buf.len(),
+            "r0 outside buffer"
+        );
+    }
+    if let Some((buf, rows)) = r1 {
+        ensure!(
+            r0.is_some() && rows > 0 && rows * 2048 * 4 <= buf.len(),
+            "r1 outside buffer"
+        );
+    }
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        let r = apple::dispatch_mixer(gamma, down_buf, down_kind, down_rows, up_buf, up_kind, xs);
+        let r = apple::dispatch_mixer_route(
+            gamma, down_buf, down_kind, down_rows, up_buf, up_kind, r0, r1, xs,
+        );
         if r.is_err() {
             FAILURES.fetch_add(1, Ordering::Relaxed);
         }
@@ -262,7 +310,9 @@ pub fn mixer(
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     {
-        let _ = (gamma, down_buf, down_kind, down_rows, up_buf, up_kind, xs);
+        let _ = (
+            gamma, down_buf, down_kind, down_rows, up_buf, up_kind, r0, r1, xs,
+        );
         anyhow::bail!("no Metal device")
     }
 }

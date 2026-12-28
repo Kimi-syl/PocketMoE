@@ -45,6 +45,8 @@ struct MixerCombineParams { uint32_t tokens, gateStride; };
 
 id<MTLDevice> device;
 id<MTLCommandQueue> queue;
+id<MTLComputePipelineState> psoF32_1, psoF32_n;
+id<MTLComputePipelineState> psoBF16_1, psoBF16_n;
 id<MTLComputePipelineState> psoQ8_1, psoQ8_n;
 id<MTLComputePipelineState> psoQ4K_1, psoQ4K_n;
 id<MTLComputePipelineState> psoQ5K_1, psoQ5K_n;
@@ -82,15 +84,17 @@ void encodeProjection(
     const Params &p)
 {
     id<MTLComputePipelineState> pso = nil;
-    bool twoRow = false;
+    bool fourRow = false;
     bool needsGrid = false;
     switch (p.kind) {
-        case 8:  pso = (p.tokens == 1) ? psoQ8_1     : psoQ8_n;     twoRow = (p.tokens == 1); break;
-        case 12: pso = (p.tokens == 1) ? psoQ4K_1    : psoQ4K_n;    twoRow = (p.tokens == 1); break;
-        case 13: pso = (p.tokens == 1) ? psoQ5K_1    : psoQ5K_n;    twoRow = (p.tokens == 1); break;
-        case 29: pso = (p.tokens == 1) ? psoIQ1M_1   : psoIQ1M_n;   twoRow = (p.tokens == 1); needsGrid = true; break;
-        case 16: pso = (p.tokens == 1) ? psoIQ2XXS_1 : psoIQ2XXS_n; twoRow = (p.tokens == 1); needsGrid = true; break;
-        default: pso = psoIQ2Other;                                 twoRow = false;           needsGrid = true; break;
+        case 0:  pso = (p.tokens == 1) ? psoF32_1    : psoF32_n;    fourRow = (p.tokens == 1); break;
+        case 30: pso = (p.tokens == 1) ? psoBF16_1   : psoBF16_n;   fourRow = (p.tokens == 1); break;
+        case 8:  pso = (p.tokens == 1) ? psoQ8_1     : psoQ8_n;     fourRow = (p.tokens == 1); break;
+        case 12: pso = (p.tokens == 1) ? psoQ4K_1    : psoQ4K_n;    fourRow = (p.tokens == 1); break;
+        case 13: pso = (p.tokens == 1) ? psoQ5K_1    : psoQ5K_n;    fourRow = (p.tokens == 1); break;
+        case 29: pso = (p.tokens == 1) ? psoIQ1M_1   : psoIQ1M_n;   fourRow = (p.tokens == 1); needsGrid = true; break;
+        case 16: pso = (p.tokens == 1) ? psoIQ2XXS_1 : psoIQ2XXS_n; fourRow = (p.tokens == 1); needsGrid = true; break;
+        default: pso = psoIQ2Other;                                 fourRow = false;           needsGrid = true; break;
     }
     [encoder setComputePipelineState:pso];
     [encoder setBuffer:weights offset:0 atIndex:0];
@@ -99,7 +103,7 @@ void encodeProjection(
     [encoder setBuffer:outBuf offset:outOff atIndex:3];
     if (needsGrid) [encoder setBuffer:grids offset:0 atIndex:4];
     [encoder setBytes:&p length:sizeof(p) atIndex:5];
-    size_t groups = twoRow ? ((size_t(p.rows) + 1) / 2) : size_t(p.rows);
+    size_t groups = fourRow ? ((size_t(p.rows) + 3) / 4) : size_t(p.rows);
     size_t threads = groups * 32;
     size_t tg = std::min<size_t>(128, threads);
     [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)
@@ -116,6 +120,10 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         id<MTLLibrary> lib = [device newLibraryWithData:data error:&error];
         if (!lib) { NSLog(@"PocketMoE metallib %@", error); return false; }
+        psoF32_1     = makePso(lib, @"pmoe_f32_1");
+        psoF32_n     = makePso(lib, @"pmoe_f32_n");
+        psoBF16_1    = makePso(lib, @"pmoe_bf16_1");
+        psoBF16_n    = makePso(lib, @"pmoe_bf16_n");
         psoQ8_1      = makePso(lib, @"pmoe_q8_0_1");
         psoQ8_n      = makePso(lib, @"pmoe_q8_0_n");
         psoQ4K_1     = makePso(lib, @"pmoe_q4k_1");
@@ -132,14 +140,15 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoMixNorm   = makePso(lib, @"pmoe_mixer_norm_q8");
         psoMixSilu   = makePso(lib, @"pmoe_mixer_silu_quant");
         psoMixCombine = makePso(lib, @"pmoe_mixer_combine");
-        if (!psoQ8_1 || !psoQ8_n || !psoQ4K_1 || !psoQ4K_n || !psoQ5K_1 || !psoQ5K_n ||
+        if (!psoF32_1 || !psoF32_n || !psoBF16_1 || !psoBF16_n ||
+            !psoQ8_1 || !psoQ8_n || !psoQ4K_1 || !psoQ4K_n || !psoQ5K_1 || !psoQ5K_n ||
             !psoIQ1M_1 || !psoIQ1M_n || !psoIQ2XXS_1 || !psoIQ2XXS_n || !psoIQ2Other ||
             !psoSwiGlu || !psoReduce || !psoMixNorm || !psoMixSilu || !psoMixCombine) {
             return false;
         }
         queue = [device newCommandQueue];
         grids      = [device newBufferWithBytes:bytes length:size options:MTLResourceStorageModeShared];
-        activation = [device newBufferWithLength:256 * 1024 options:MTLResourceStorageModeShared];
+        activation = [device newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared];
         scales     = [device newBufferWithLength:32 * 1024 options:MTLResourceStorageModeShared];
         output     = [device newBufferWithLength:8 * 1024 * 1024 options:MTLResourceStorageModeShared];
         moeGate    = [device newBufferWithLength:72 * 512 * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -175,25 +184,28 @@ extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
         if (!count || count > 128) return false;
         size_t qCursor = 0, dCursor = 0, oCursor = 0, offsets[128] = {};
         id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        id<MTLComputeCommandEncoder> encoder =
+            [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!encoder) return false;
         size_t remaining = 0;
         for (size_t i = 0; i < count; ++i) {
             const Job &j = jobs[i];
             id<MTLBuffer> weights = (__bridge id<MTLBuffer>)j.handle;
-            const size_t dBytes = j.cols / (j.kind == 8 ? 32 : 256) * sizeof(float);
+            const bool isFloat = (j.kind == 0 || j.kind == 30);
+            const size_t qBytes = isFloat ? size_t(j.cols) * sizeof(float) : size_t(j.cols);
+            const size_t dBytes = isFloat ? 0 : (j.cols / (j.kind == 8 ? 32 : 256) * sizeof(float));
             const size_t oBytes = size_t(j.rows) * sizeof(float);
-            if (qCursor + j.cols > activation.length || dCursor + dBytes > scales.length ||
+            if (qCursor + qBytes > activation.length || dCursor + dBytes > scales.length ||
                 oCursor + oBytes > output.length || size_t(j.offset) + size_t(j.rows) * j.stride > weights.length) {
                 [encoder endEncoding];
                 return false;
             }
-            std::memcpy((char *)activation.contents + qCursor, j.q, j.cols);
-            std::memcpy((char *)scales.contents + dCursor, j.d, dBytes);
+            std::memcpy((char *)activation.contents + qCursor, j.q, qBytes);
+            if (dBytes) std::memcpy((char *)scales.contents + dCursor, j.d, dBytes);
             offsets[i] = oCursor;
             if (remaining) {
                 --remaining;
-                qCursor += align256(j.cols);
+                qCursor += align256(qBytes);
                 dCursor += align256(dBytes);
                 oCursor += align256(oBytes);
                 continue;
@@ -204,12 +216,15 @@ extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
                     other.cols != j.cols || other.rows != j.rows || other.stride != j.stride) break;
                 ++remaining;
             }
+            const uint32_t qStep = isFloat
+                ? uint32_t(align256(qBytes) / sizeof(float))
+                : uint32_t(align256(qBytes));
             Params p = {
                 j.kind, j.rows, j.cols, j.stride, j.offset, uint32_t(remaining + 1),
-                uint32_t(align256(j.cols)), uint32_t(align256(dBytes) / 4), uint32_t(align256(oBytes) / 4)
+                qStep, uint32_t(align256(dBytes) / 4), uint32_t(align256(oBytes) / 4)
             };
             encodeProjection(encoder, weights, activation, qCursor, scales, dCursor, output, oCursor, p);
-            qCursor += align256(j.cols);
+            qCursor += align256(qBytes);
             dCursor += align256(dBytes);
             oCursor += align256(oBytes);
         }
@@ -275,13 +290,14 @@ extern "C" bool pm_gpu_moe(
         }
 
         id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        id<MTLComputeCommandEncoder> encoder =
+            [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!encoder) return false;
 
         const size_t hiddenBytes = size_t(hiddenRows) * sizeof(float);
         const size_t downBytes = size_t(outRows) * sizeof(float);
 
-        // Stage 1: gate and up projections for all routed experts.
+        // Stage 1: gate and up projections for all routed experts (run concurrently).
         for (size_t i = 0; i < taskCount; ) {
             const MoeTask &first = tasks[i];
             size_t run = 1;
@@ -317,6 +333,8 @@ extern "C" bool pm_gpu_moe(
             }
         }
 
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
         // Stage 2: fused SwiGLU + activation quantization directly into moeMidQ / moeMidD.
         auto encodeSwiGlu = [&](size_t startSlot, size_t count, bool block32) {
             SwiGluParams sp = { uint32_t(count), hiddenRows, hiddenRows, hiddenRows,
@@ -341,7 +359,9 @@ extern "C" bool pm_gpu_moe(
             encodeSwiGlu(taskCount, tokenCount, sharedBlock32);
         }
 
-        // Stage 3: down projections reading directly from moeMidQ / moeMidD.
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Stage 3: down projections reading directly from moeMidQ / moeMidD (run concurrently).
         for (size_t i = 0; i < taskCount; ) {
             const MoeTask &first = tasks[i];
             size_t run = 1;
@@ -368,6 +388,8 @@ extern "C" bool pm_gpu_moe(
                 t += run;
             }
         }
+
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Stage 4: weighted reduction across experts (+ optional shared expert) into output.
         ReduceParams rp = { uint32_t(tokenCount), outRows, uint32_t(taskCount), outRows,
@@ -398,8 +420,12 @@ extern "C" bool pm_gpu_mixer(
     void *gammaHandle,
     void *downHandle, uint32_t downKind, uint32_t downRows, uint32_t downStride,
     void *upHandle, uint32_t upKind, uint32_t upStride,
+    void *r0Handle, uint32_t r0Rows,
+    void *r1Handle, uint32_t r1Rows,
     const float *xIn, size_t tokenCount,
-    float *mixedOut, float *injectOut, uint64_t *ns)
+    float *mixedOut, float *injectOut,
+    float *r0Out, float *r1Out,
+    uint64_t *ns)
 {
     @autoreleasepool {
         std::lock_guard<std::mutex> guard(lock);
@@ -414,7 +440,8 @@ extern "C" bool pm_gpu_mixer(
         std::memcpy(mixIn.contents, xIn, tokenCount * 8192 * sizeof(float));
 
         id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        id<MTLComputeCommandEncoder> encoder =
+            [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!encoder) return false;
 
         id<MTLBuffer> gammaBuf = (__bridge id<MTLBuffer>)gammaHandle;
@@ -432,6 +459,7 @@ extern "C" bool pm_gpu_mixer(
         [encoder setBytes:&np length:sizeof(np) atIndex:5];
         [encoder dispatchThreads:MTLSizeMake(tokenCount * 4 * 32, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Stage 2: down projection (8192 -> 256 or 260, Q8_0).
         for (size_t t = 0; t < tokenCount; ) {
@@ -444,6 +472,7 @@ extern "C" bool pm_gpu_mixer(
                 moeGate, t * zStride * sizeof(float), pd);
             t += run;
         }
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Stage 3: silu(z * 0.25) + quantize into moeMidQ/moeMidD (+ inject -> output tail).
         const size_t injectByteOffset = align256(tokenCount * 2048 * sizeof(float));
@@ -457,6 +486,7 @@ extern "C" bool pm_gpu_mixer(
         [encoder setBytes:&sp length:sizeof(sp) atIndex:4];
         [encoder dispatchThreads:MTLSizeMake(tokenCount * 32, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Stage 4: up projection (256 -> 8192).
         for (size_t t = 0; t < tokenCount; ) {
@@ -469,6 +499,7 @@ extern "C" bool pm_gpu_mixer(
                 moeDown, t * 8192 * sizeof(float), pu);
             t += run;
         }
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Stage 5: weighted sigmoid combine (8192 -> 2048).
         MixerCombineParams cp = { uint32_t(tokenCount), 8192 };
@@ -480,6 +511,31 @@ extern "C" bool pm_gpu_mixer(
         [encoder dispatchThreads:MTLSizeMake(tokenCount * 2048, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+        // Stage 6 (optional): fused F32 router + next-layer router reading mixedOut directly on GPU.
+        const size_t r0ByteOffset = align256(injectByteOffset + (hasInject ? tokenCount * 4 * sizeof(float) : 0));
+        const size_t r1ByteOffset = align256(r0ByteOffset + (r0Handle ? tokenCount * size_t(r0Rows) * sizeof(float) : 0));
+        if (r0Handle) {
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            id<MTLBuffer> r0Buf = (__bridge id<MTLBuffer>)r0Handle;
+            id<MTLBuffer> r1Buf = r1Handle ? (__bridge id<MTLBuffer>)r1Handle : nil;
+            for (size_t t = 0; t < tokenCount; ) {
+                size_t run = std::min<size_t>(4, tokenCount - t);
+                Params p0 = { 0, r0Rows, 2048, 2048 * 4, 0, uint32_t(run), 2048, 0, r0Rows };
+                encodeProjection(encoder, r0Buf,
+                    output, t * 2048 * sizeof(float),
+                    scales, 0,
+                    output, r0ByteOffset + t * size_t(r0Rows) * sizeof(float), p0);
+                if (r1Buf) {
+                    Params p1 = { 0, r1Rows, 2048, 2048 * 4, 0, uint32_t(run), 2048, 0, r1Rows };
+                    encodeProjection(encoder, r1Buf,
+                        output, t * 2048 * sizeof(float),
+                        scales, 0,
+                        output, r1ByteOffset + t * size_t(r1Rows) * sizeof(float), p1);
+                }
+                t += run;
+            }
+        }
+
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];
@@ -489,6 +545,12 @@ extern "C" bool pm_gpu_mixer(
         std::memcpy(mixedOut, output.contents, tokenCount * 2048 * sizeof(float));
         if (hasInject && injectOut) {
             std::memcpy(injectOut, (char *)output.contents + injectByteOffset, tokenCount * 4 * sizeof(float));
+        }
+        if (r0Handle && r0Out) {
+            std::memcpy(r0Out, (char *)output.contents + r0ByteOffset, tokenCount * size_t(r0Rows) * sizeof(float));
+        }
+        if (r1Handle && r1Out) {
+            std::memcpy(r1Out, (char *)output.contents + r1ByteOffset, tokenCount * size_t(r1Rows) * sizeof(float));
         }
         return true;
     }

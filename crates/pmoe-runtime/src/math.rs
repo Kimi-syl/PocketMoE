@@ -59,28 +59,49 @@ impl Matrix {
         if pmoe_metal::active()
             && !xs.is_empty()
             && xs.len() <= 8
-            && N <= 3
+            && N <= 4
             && matrices.iter().all(|m| {
                 pmoe_metal::supported(m.shape.kind)
-                    && m.shape.rows() <= 8192
-                    && m.shape.dims[0] <= 8192
+                    && m.shape.dims[0] <= 10240
+                    && (!matches!(m.shape.kind, pmoe_quant::Kind::F32 | pmoe_quant::Kind::BF16)
+                        || m.shape.dims[0].is_multiple_of(4))
             })
         {
-            let mut jobs = Vec::with_capacity(N * xs.len());
-            for m in matrices {
-                for &x in xs {
-                    jobs.push(pmoe_metal::Job {
-                        buffer: &m.data,
-                        kind: m.shape.kind,
-                        offset: 0,
-                        rows: m.shape.rows(),
-                        x,
-                    });
+            let total_out: usize = matrices
+                .iter()
+                .map(|m| m.shape.rows().saturating_mul(4).next_multiple_of(256))
+                .sum::<usize>()
+                .saturating_mul(xs.len());
+            let total_act: usize = matrices
+                .iter()
+                .map(|m| {
+                    let elem =
+                        if matches!(m.shape.kind, pmoe_quant::Kind::F32 | pmoe_quant::Kind::BF16) {
+                            4
+                        } else {
+                            1
+                        };
+                    m.shape.dims[0].saturating_mul(elem).next_multiple_of(256)
+                })
+                .sum::<usize>()
+                .saturating_mul(xs.len());
+            if total_out <= 8 * 1024 * 1024 && total_act <= 1024 * 1024 {
+                let mut jobs = Vec::with_capacity(N * xs.len());
+                for m in matrices {
+                    for &x in xs {
+                        jobs.push(pmoe_metal::Job {
+                            buffer: &m.data,
+                            kind: m.shape.kind,
+                            offset: 0,
+                            rows: m.shape.rows(),
+                            x,
+                        });
+                    }
                 }
-            }
-            if let Ok(rows) = pmoe_metal::batch(&jobs) {
-                let mut rows = rows.into_iter();
-                return std::array::from_fn(|_| rows.by_ref().take(xs.len()).collect());
+                if let Ok(rows) = pmoe_metal::batch(&jobs) {
+                    let mut rows = rows.into_iter();
+                    return std::array::from_fn(|_| rows.by_ref().take(xs.len()).collect());
+                }
             }
         }
         matrices.map(|m| m.mv_batch(xs))
@@ -134,7 +155,20 @@ pub fn vector(a: &Archive, name: &str, n: usize) -> Result<Vec<f32>> {
 }
 pub fn dot(x: &[f32], y: &[f32]) -> f32 {
     assert_eq!(x.len(), y.len());
-    x.iter().zip(y).map(|(a, b)| (a * b) as f64).sum::<f64>() as f32
+    let mut acc = [0f32; 4];
+    let (xc, xr) = x.as_chunks::<4>();
+    let (yc, yr) = y.as_chunks::<4>();
+    for (a, b) in xc.iter().zip(yc) {
+        acc[0] += a[0] * b[0];
+        acc[1] += a[1] * b[1];
+        acc[2] += a[2] * b[2];
+        acc[3] += a[3] * b[3];
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for (&a, &b) in xr.iter().zip(yr) {
+        sum += a * b;
+    }
+    sum
 }
 pub fn sigmoid(x: f32) -> f32 {
     1. / (1. + (-x).exp())
@@ -144,8 +178,19 @@ pub fn silu(x: f32) -> f32 {
 }
 pub fn norm(x: &mut [f32], w: &[f32]) {
     assert_eq!(x.len(), w.len());
-    let mean = x.iter().map(|a| (a * a) as f64).sum::<f64>() / x.len() as f64;
-    let scale = (mean as f32 + 1e-6).sqrt().recip();
+    let mut acc = [0f32; 4];
+    let (xc, xr) = x.as_chunks::<4>();
+    for a in xc {
+        acc[0] += a[0] * a[0];
+        acc[1] += a[1] * a[1];
+        acc[2] += a[2] * a[2];
+        acc[3] += a[3] * a[3];
+    }
+    let mut sq = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for &a in xr {
+        sq += a * a;
+    }
+    let scale = (sq / x.len() as f32 + 1e-6).sqrt().recip();
     for (v, a) in x.iter_mut().zip(w) {
         *v = (*v * scale) * a;
     }

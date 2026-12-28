@@ -58,6 +58,7 @@ impl Delta {
         }
         let (q, k) = qk.split_at(2048);
         let mut result = vec![0.; 4096];
+        let inv_sqrt_128 = 128f32.sqrt().recip();
         state
             .par_chunks_exact_mut(128 * 128)
             .zip(result.par_chunks_exact_mut(128))
@@ -65,6 +66,8 @@ impl Delta {
             .for_each(|(h, (s, out))| {
                 let at = (h % 16) * 128;
                 let (q, k) = (&q[at..at + 128], &k[at..at + 128]);
+                let (qc, _) = q.as_chunks::<4>();
+                let (kc, _) = k.as_chunks::<4>();
                 let beta = sigmoid(ba[h]);
                 let alpha = ba[h + 32] + self.dt[h];
                 let softplus = if alpha > 20. {
@@ -74,14 +77,25 @@ impl Delta {
                 };
                 let decay = (self.a[h] * softplus).exp();
                 for (j, row) in s.chunks_exact_mut(128).enumerate() {
-                    for a in &mut *row {
-                        *a *= decay;
+                    let (rc, _) = row.as_chunks_mut::<4>();
+                    let mut dk = [0f32; 4];
+                    for (r4, k4) in rc.iter_mut().zip(kc) {
+                        for c in 0..4 {
+                            let val = r4[c] * decay;
+                            r4[c] = val;
+                            dk[c] += val * k4[c];
+                        }
                     }
-                    let d = beta * (v[128 * h + j] - dot(row, k));
-                    for (a, b) in row.iter_mut().zip(k) {
-                        *a += d * b;
+                    let d = beta * (v[128 * h + j] - ((dk[0] + dk[1]) + (dk[2] + dk[3])));
+                    let mut dq = [0f32; 4];
+                    for ((r4, k4), q4) in rc.iter_mut().zip(kc).zip(qc) {
+                        for c in 0..4 {
+                            let val = r4[c] + d * k4[c];
+                            r4[c] = val;
+                            dq[c] += val * q4[c];
+                        }
                     }
-                    out[j] = dot(row, q) * 128f32.sqrt().recip();
+                    out[j] = ((dq[0] + dq[1]) + (dq[2] + dq[3])) * inv_sqrt_128;
                 }
                 norm(out, &self.gamma);
                 for j in 0..128 {
@@ -91,9 +105,8 @@ impl Delta {
         result
     }
     pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Vec<f32> {
-        let z = self.qkvz.mv(x);
-        let ba = self.ba.mv(x);
-        let result = self.step_state(z, &ba, seq, slot, None);
+        let [mut zs, mut bas] = Matrix::group([&self.qkvz, &self.ba], &[x]);
+        let result = self.step_state(zs.pop().unwrap(), &bas.pop().unwrap(), seq, slot, None);
         self.output.mv(&result)
     }
     pub fn forward_batch(
@@ -104,8 +117,7 @@ impl Delta {
         mut replays: Option<&mut Vec<DeltaReplay>>,
     ) -> Vec<Vec<f32>> {
         let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-        let zs = self.qkvz.mv_batch(&refs);
-        let bas = self.ba.mv_batch(&refs);
+        let [zs, bas] = Matrix::group([&self.qkvz, &self.ba], &refs);
         let save = xs.len().saturating_sub(1);
         if let Some(ref mut r) = replays
             && r.len() < save
@@ -152,12 +164,21 @@ impl Delta {
                 };
                 let decay = (self.a[h] * softplus).exp();
                 for (j, row) in s.chunks_exact_mut(128).enumerate() {
-                    for a in &mut *row {
-                        *a *= decay;
+                    let (rc, _) = row.as_chunks_mut::<4>();
+                    let (kc, _) = k.as_chunks::<4>();
+                    let mut dk = [0f32; 4];
+                    for (r4, k4) in rc.iter_mut().zip(kc) {
+                        for c in 0..4 {
+                            let val = r4[c] * decay;
+                            r4[c] = val;
+                            dk[c] += val * k4[c];
+                        }
                     }
-                    let d = beta * (v[128 * h + j] - dot(row, k));
-                    for (a, b) in row.iter_mut().zip(k) {
-                        *a += d * b;
+                    let d = beta * (v[128 * h + j] - ((dk[0] + dk[1]) + (dk[2] + dk[3])));
+                    for (r4, k4) in rc.iter_mut().zip(kc) {
+                        for c in 0..4 {
+                            r4[c] += d * k4[c];
+                        }
                     }
                 }
             });
@@ -207,7 +228,7 @@ impl Ple {
             conv: vector(a, "blk.1.ple_conv1d.weight", 32768)?,
         })
     }
-    pub fn rows(&self, history: &[u32], id: u32) -> Result<Vec<f32>> {
+    pub fn history_pair(&self, history: &[u32]) -> (u32, u32) {
         let mut ids = history.iter().rev();
         let prev = ids.next().copied().unwrap_or(self.eos);
         let older = if prev == self.eos {
@@ -215,24 +236,34 @@ impl Ple {
         } else {
             ids.next().copied().unwrap_or(self.eos)
         };
+        (prev, older)
+    }
+    pub fn rows_from_pair(&self, prev: u32, older: u32, id: u32) -> Result<Vec<f32>> {
         self.rows_with_history(prev, older, id)
     }
-    pub fn rows_for_batch(&self, history: &[u32], batch: &[u32], idx: usize) -> Result<Vec<f32>> {
-        let prev = if idx >= 1 {
-            batch[idx - 1]
-        } else {
-            history.last().copied().unwrap_or(self.eos)
-        };
-        let older = if prev == self.eos {
-            self.eos
-        } else if idx >= 2 {
-            batch[idx - 2]
-        } else if idx == 1 {
-            history.last().copied().unwrap_or(self.eos)
-        } else {
-            history.iter().rev().nth(1).copied().unwrap_or(self.eos)
-        };
-        self.rows_with_history(prev, older, batch[idx])
+    pub fn rows_batch_from_pair(
+        &self,
+        hist_prev: u32,
+        hist_older: u32,
+        batch: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        batch
+            .par_iter()
+            .enumerate()
+            .map(|(idx, &id)| {
+                let prev = if idx >= 1 { batch[idx - 1] } else { hist_prev };
+                let older = if prev == self.eos {
+                    self.eos
+                } else if idx >= 2 {
+                    batch[idx - 2]
+                } else if idx == 1 {
+                    hist_prev
+                } else {
+                    hist_older
+                };
+                self.rows_with_history(prev, older, id)
+            })
+            .collect()
     }
     fn rows_with_history(&self, prev: u32, older: u32, id: u32) -> Result<Vec<f32>> {
         let [a, b, c] = self.multipliers;
@@ -251,15 +282,14 @@ impl Ple {
     pub fn forward(&self, h: &mut [f32], seq: &mut Sequence, emb: &[f32]) {
         self.forward_record(h, seq, emb, None);
     }
-    pub fn forward_record(
+    fn apply_kv(
         &self,
         h: &mut [f32],
         seq: &mut Sequence,
-        emb: &[f32],
+        mut k: Vec<f32>,
+        value: Vec<f32>,
         record: Option<&mut Vec<f32>>,
     ) {
-        let mut k = self.key.mv(emb);
-        let value = self.value.mv(emb);
         let mut q = h.to_vec();
         let mut gated = Vec::with_capacity(8192);
         let mut y = Vec::with_capacity(8192);
@@ -284,6 +314,33 @@ impl Ple {
         conv(&mut y, seq.ple(), &self.conv, 3);
         for i in 0..8192 {
             h[i] += gated[i] + y[i];
+        }
+    }
+    pub fn forward_record(
+        &self,
+        h: &mut [f32],
+        seq: &mut Sequence,
+        emb: &[f32],
+        record: Option<&mut Vec<f32>>,
+    ) {
+        let [mut ks, mut vs] = Matrix::group([&self.key, &self.value], &[emb]);
+        self.apply_kv(h, seq, ks.pop().unwrap(), vs.pop().unwrap(), record);
+    }
+    pub fn forward_batch(
+        &self,
+        hs: &mut [Vec<f32>],
+        seq: &mut Sequence,
+        embs: &[Vec<f32>],
+        mut records: Option<&mut Vec<Vec<f32>>>,
+    ) {
+        let refs: Vec<&[f32]> = embs.iter().map(Vec::as_slice).collect();
+        let [ks, vs] = Matrix::group([&self.key, &self.value], &refs);
+        let save = hs.len().saturating_sub(1);
+        for (t, ((h, k), v)) in hs.iter_mut().zip(ks).zip(vs).enumerate() {
+            let rec = records
+                .as_deref_mut()
+                .and_then(|rs| (t < save).then(|| &mut rs[t]));
+            self.apply_kv(h, seq, k, v, rec);
         }
     }
     pub fn replay(&self, seq: &mut Sequence, y_in: &[f32]) {

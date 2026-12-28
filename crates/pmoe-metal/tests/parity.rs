@@ -1,6 +1,8 @@
 #![cfg(all(feature = "metal", target_vendor = "apple"))]
 use anyhow::Result;
-use pmoe_metal::{Buffer, Job, MoeExpertTask, MoeSharedSpec, activate, batch, mixer, moe};
+use pmoe_metal::{
+    Buffer, Job, MoeExpertTask, MoeSharedSpec, activate, batch, mixer, mixer_with_routers, moe,
+};
 use pmoe_quant::{Input, Kind};
 
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -32,6 +34,21 @@ fn assert_close(label: &str, cpu: &[f32], gpu: &[f32], rel_tol: f32, min_cos: f6
 }
 
 fn fill_quant(buf: &mut [u8], k: Kind, byte: &mut impl FnMut() -> u8) {
+    if k == Kind::F32 {
+        for chunk in buf.chunks_exact_mut(4) {
+            let v = (byte() as f32 / 128.0) - 1.0;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        return;
+    }
+    if k == Kind::BF16 {
+        for chunk in buf.chunks_exact_mut(2) {
+            let v = (byte() as f32 / 128.0) - 1.0;
+            let bits = (v.to_bits() >> 16) as u16;
+            chunk.copy_from_slice(&bits.to_le_bytes());
+        }
+        return;
+    }
     for (block, b) in buf.chunks_exact_mut(k.block().1).enumerate() {
         for a in b.iter_mut() {
             *a = byte();
@@ -67,6 +84,8 @@ fn projections_on_real_gpu() -> Result<()> {
         (seed >> 24) as u8
     };
     for k in [
+        Kind::F32,
+        Kind::BF16,
         Kind::Q4K,
         Kind::Q5K,
         Kind::Q8_0,
@@ -76,7 +95,7 @@ fn projections_on_real_gpu() -> Result<()> {
         Kind::IQ2S,
     ] {
         let n = 2048;
-        let rows = 129; // exercise odd row count with 2-row SIMD kernels
+        let rows = 131; // exercise non-multiple-of-4 row count with 4-row SIMD kernels
         let stride = k.bytes(n)?;
         let mut buffer = Buffer::new(stride * rows + 4096)?;
         fill_quant(&mut buffer[4096..], k, &mut byte);
@@ -362,6 +381,31 @@ fn fused_moe_and_mixer_match_cpu() -> Result<()> {
                 1e-2,
                 0.9999,
             );
+        }
+        if down_rows == 260 {
+            let mut r0_buf = Buffer::new(Kind::F32.bytes(2048)? * 256)?;
+            let mut r1_buf = Buffer::new(Kind::F32.bytes(2048)? * 256)?;
+            fill_quant(&mut r0_buf, Kind::F32, &mut byte);
+            fill_quant(&mut r1_buf, Kind::F32, &mut byte);
+            let (gm, gi, gr0, gr1) = mixer_with_routers(
+                &gamma_buf,
+                &down_buf,
+                Kind::Q8_0,
+                down_rows,
+                &up_buf,
+                up_kind,
+                Some((&r0_buf, 256)),
+                Some((&r1_buf, 256)),
+                &mx_refs,
+            )?;
+            for t in 0..2 {
+                assert_close("mixer+router mixed", &gpu_mixed[t], &gm[t], 1e-5, 0.999999);
+                assert_close("mixer+router inject", &gpu_inj[t], &gi[t], 1e-5, 0.999999);
+                let exp0 = cpu_mv(Kind::F32, &r0_buf, 256, &gm[t]);
+                let exp1 = cpu_mv(Kind::F32, &r1_buf, 256, &gm[t]);
+                assert_close("mixer+router r0", &exp0, &gr0[t], 1e-4, 0.99999);
+                assert_close("mixer+router r1", &exp1, &gr1[t], 1e-4, 0.99999);
+            }
         }
     }
     Ok(())

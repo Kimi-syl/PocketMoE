@@ -81,10 +81,16 @@ unsafe extern "C" {
         up_handle: *mut c_void,
         up_kind: u32,
         up_stride: u32,
+        r0_handle: *mut c_void,
+        r0_rows: u32,
+        r1_handle: *mut c_void,
+        r1_rows: u32,
         x_in: *const f32,
         token_count: usize,
         mixed_out: *mut f32,
         inject_out: *mut f32,
+        r0_out: *mut f32,
+        r1_out: *mut f32,
         time: *mut u64,
     ) -> bool;
 }
@@ -149,11 +155,15 @@ fn shared_handle(buf: &Buffer) -> Result<*mut c_void> {
 pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     // A token fans out to eight experts and both gate/up projections.
     // Only reuse identical live slices with the same quantization kind.
-    let mut inputs = Vec::with_capacity(jobs.len());
+    // F32 and BF16 pass raw f32 activations straight to Metal (no CPU quantization).
+    let mut inputs: Vec<Option<Input<'_>>> = Vec::with_capacity(jobs.len());
     let mut unique: Vec<&Job<'_>> = Vec::new();
     let indices: Vec<_> = jobs
         .iter()
         .map(|j| {
+            if matches!(j.kind, Kind::F32 | Kind::BF16) {
+                return usize::MAX;
+            }
             if let Some(i) = unique
                 .iter()
                 .position(|a| a.kind == j.kind && std::ptr::eq(a.x, j.x))
@@ -162,7 +172,7 @@ pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
             }
             let i = inputs.len();
             unique.push(j);
-            inputs.push(Input::new(j.kind, j.x));
+            inputs.push(Some(Input::new(j.kind, j.x)));
             i
         })
         .collect();
@@ -172,7 +182,12 @@ pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
         .zip(indices)
         .zip(&mut result)
         .map(|((j, a), r)| -> Result<_> {
-            let (q, d) = inputs[a].quantized();
+            let (q_ptr, d_ptr) = if matches!(j.kind, Kind::F32 | Kind::BF16) {
+                (j.x.as_ptr().cast::<i8>(), std::ptr::null())
+            } else {
+                let (q, d) = inputs[a].as_ref().unwrap().quantized();
+                (q.as_ptr(), d.as_ptr())
+            };
             Ok(RawJob {
                 handle: shared_handle(j.buffer)?,
                 offset: j.offset.try_into()?,
@@ -180,8 +195,8 @@ pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
                 rows: j.rows.try_into()?,
                 cols: j.x.len().try_into()?,
                 stride: j.kind.bytes(j.x.len())?.try_into()?,
-                q: q.as_ptr(),
-                d: d.as_ptr(),
+                q: q_ptr,
+                d: d_ptr,
                 result: r.as_mut_ptr(),
             })
         })
@@ -303,15 +318,17 @@ pub(super) fn dispatch_moe(
     Ok(flat.chunks_exact(2048).map(|c| c.to_vec()).collect())
 }
 
-pub(super) fn dispatch_mixer(
+pub(super) fn dispatch_mixer_route(
     gamma: &Buffer,
     down_buf: &Buffer,
     down_kind: Kind,
     down_rows: usize,
     up_buf: &Buffer,
     up_kind: Kind,
+    r0: Option<(&Buffer, usize)>,
+    r1: Option<(&Buffer, usize)>,
     xs: &[&[f32]],
-) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>)> {
     let mut x_flat = Vec::with_capacity(xs.len() * 8192);
     for x in xs {
         x_flat.extend_from_slice(x);
@@ -320,6 +337,24 @@ pub(super) fn dispatch_mixer(
     let mut mixed_flat = vec![0f32; xs.len() * 2048];
     let mut inject_flat = if has_inject {
         vec![0f32; xs.len() * 4]
+    } else {
+        vec![]
+    };
+    let (r0_handle, r0_rows) = match r0 {
+        Some((b, rows)) => (shared_handle(b)?, rows),
+        None => (std::ptr::null_mut(), 0),
+    };
+    let (r1_handle, r1_rows) = match r1 {
+        Some((b, rows)) => (shared_handle(b)?, rows),
+        None => (std::ptr::null_mut(), 0),
+    };
+    let mut r0_flat = if r0_rows > 0 {
+        vec![0f32; xs.len() * r0_rows]
+    } else {
+        vec![]
+    };
+    let mut r1_flat = if r1_rows > 0 {
+        vec![0f32; xs.len() * r1_rows]
     } else {
         vec![]
     };
@@ -335,11 +370,25 @@ pub(super) fn dispatch_mixer(
                 shared_handle(up_buf)?,
                 up_kind as u32,
                 up_kind.bytes(256)?.try_into()?,
+                r0_handle,
+                r0_rows as u32,
+                r1_handle,
+                r1_rows as u32,
                 x_flat.as_ptr(),
                 xs.len(),
                 mixed_flat.as_mut_ptr(),
                 if has_inject {
                     inject_flat.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if r0_rows > 0 {
+                    r0_flat.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if r1_rows > 0 {
+                    r1_flat.as_mut_ptr()
                 } else {
                     std::ptr::null_mut()
                 },
@@ -355,5 +404,15 @@ pub(super) fn dispatch_mixer(
     } else {
         vec![vec![]; xs.len()]
     };
-    Ok((mixed, inject))
+    let r0_out = if r0_rows > 0 {
+        r0_flat.chunks_exact(r0_rows).map(|c| c.to_vec()).collect()
+    } else {
+        vec![]
+    };
+    let r1_out = if r1_rows > 0 {
+        r1_flat.chunks_exact(r1_rows).map(|c| c.to_vec()).collect()
+    } else {
+        vec![]
+    };
+    Ok((mixed, inject, r0_out, r1_out))
 }
