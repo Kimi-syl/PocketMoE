@@ -33,7 +33,9 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
     let tok = Tokenizer::load(m.archive())?;
     let load = begin.elapsed().as_secs_f64();
     let mut passed = true;
-    let mode = if check { "validate" } else { "bench" };
+    let mode = args[0].as_str();
+    let record = mode == "record";
+    let forced = mode == "quality" || record;
     for name in if check && args.get(5).is_some_and(|s| s == "long") {
         vec!["long"]
     } else if check {
@@ -47,6 +49,7 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
         let mut seq = Sequence::new(ctx)?;
         let dir = Path::new(&args[3]).join(format!("validation-{name}"));
         let dump = std::env::var_os("PMOE_LOGITS_DIR").map(std::path::PathBuf::from);
+        ensure!(!record || dump.is_some(), "record requires PMOE_LOGITS_DIR");
         if let Some(out) = &dump {
             fs::create_dir_all(out)?;
         }
@@ -115,16 +118,25 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
                     fs::write(out.join(format!("{name}-{turn}-{i}.f32")), bytes)?;
                 }
                 decoded.push(id);
-                if check {
+                if check && !record {
                     let r = read_logits(&dir.join(format!("logits-{turn}-{i}.f32")))?;
                     let similarity = cosine(&logits, &r)?;
                     ensure!(
                         greedy(&r)? == expected[turn * 2 + 1][i],
                         "reference logits/token mismatch"
                     );
-                    passed &= similarity > 0.9999 && id == expected[turn * 2 + 1][i];
+                    if !forced {
+                        passed &= similarity > 0.9999 && id == expected[turn * 2 + 1][i];
+                    }
                     scores.push(similarity);
                 }
+                // Compare both distributions on the identical history even
+                // after a greedy disagreement. Never feed divergent suffixes.
+                let id = if forced {
+                    expected[turn * 2 + 1][i]
+                } else {
+                    id
+                };
                 if i + 1 < steps {
                     let timer = Instant::now();
                     logits = m.step(&mut seq, id, true)?;
@@ -139,6 +151,14 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
                 }
             }
             let tg = steps - 1;
+            let mean = if check && !record {
+                Some(scores.iter().sum::<f64>() / scores.len() as f64)
+            } else {
+                None
+            };
+            if forced && !record {
+                passed &= mean.is_some_and(|m| m >= 0.99);
+            }
             let token_bytes: Vec<u8> = decoded
                 .iter()
                 .flat_map(|&id| tok.piece(id).unwrap().iter().copied())
@@ -152,10 +172,13 @@ pub fn run(args: &[String], check: bool) -> Result<()> {
                     "decode_tps":if tg>0{Some(tg as f64/elapsed)}else{None},
                     "expert_requests":tg*320,"cache_hits":hits,"prefetch_hits":predicted,"read_us_sum":reads,
                     "greedy":decoded,"text":String::from_utf8_lossy(&token_bytes),"cosines":scores,
-                    "expected":expected.get(turn*2+1),"validation_pass":if check{Some(decoded==expected[turn*2+1]&&scores.iter().all(|&c|c>0.9999))}else{None},
+                    "mean_cosine":mean,"expected":expected.get(turn*2+1),"validation_pass":if forced{mean.map(|m|m>=0.99)}else if check{Some(decoded==expected[turn*2+1]&&scores.iter().all(|&c|c>0.9999))}else{None},
                 })
             );
         }
+    }
+    if forced {
+        ensure!(passed, "a turn fell below 0.99 mean cosine");
     }
     ensure!(passed, "logits or greedy parity failed");
     Ok(())

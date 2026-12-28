@@ -28,8 +28,8 @@ fn main() -> Result<()> {
                 }
             }
         }
-        "validate" | "bench" => {
-            if get(0)? == "validate"
+        "validate" | "quality" | "record" | "bench" => {
+            if get(0)? != "bench"
                 && let Some(case) = args.get(5)
             {
                 ensure!(
@@ -37,7 +37,7 @@ fn main() -> Result<()> {
                     "unknown case"
                 );
             }
-            bench::run(&args, get(0)? == "validate")?;
+            bench::run(&args, get(0)? != "bench")?;
         }
         "inspect" => {
             let m = Archive::open(get(1)?)?;
@@ -87,7 +87,9 @@ fn main() -> Result<()> {
             );
             std::fs::remove_file(path)?;
         }
-        _ => bail!("expected inspect, pack, verify, compare, retire-source, validate or bench"),
+        _ => bail!(
+            "expected inspect, pack, compact-ple, verify-ple, verify, compare, retire-source, validate, quality, record or bench"
+        ),
     }
     Ok(())
 }

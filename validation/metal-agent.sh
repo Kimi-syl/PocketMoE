@@ -19,4 +19,13 @@ fetch UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf "$PMOE_PACKED" 0853d8f
 first_pid=$!
 fetch UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf "$PMOE_PLE" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
 wait "$first_pid"
+if [[ "${QUALITY:-false}" == true ]]; then
+    cargo build --locked --release -p pmoe-cli --features metal
+    cli=target/release/pmoe
+    export PMOE_PREFETCH=1
+    PMOE_LOGITS_DIR=results/quality/original "$cli" record "$PMOE_PACKED" "$PMOE_PLE" validation/oracle 16
+    "$cli" compact-ple "$PMOE_PLE" "$root/compact.ple3" 3
+    PMOE_LOGITS_DIR=results/quality/compact "$cli" record "$PMOE_PACKED" "$root/compact.ple3" validation/oracle 16
+    exit 0
+fi
 cargo test --locked --release -p pmoe-runtime --features metal --test throughput -- --ignored --nocapture
