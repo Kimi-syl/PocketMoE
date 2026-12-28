@@ -7,6 +7,7 @@ sysctl -n machdep.cpu.brand_string
 sysctl -n hw.memsize
 base=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad
 export PMOE_PACKED="$root/first.gguf" PMOE_PLE="$root/second.gguf" PMOE_DRAFT="$root/draft.gguf" PMOE_METAL=1
+export PMOE_CACHE_MIB=1536 PMOE_CHECK_ORACLE=1
 fetch() {
     echo "Fetching $1"
     curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 --speed-limit 100000 --speed-time 60 "$base/$1" -o "$2"

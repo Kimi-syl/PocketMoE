@@ -10,11 +10,15 @@ fn agent_decode() -> Result<()> {
         pmoe_runtime::enable_metal()?;
     }
     let mut reference = None;
+    let cache_mib = env::var("PMOE_CACHE_MIB")
+        .unwrap_or_else(|_| "512".into())
+        .parse::<usize>()?;
+    anyhow::ensure!((64..=8192).contains(&cache_mib), "invalid expert cache");
     for speculative in [false, true] {
         let mut model = Model::open(
             env::var("PMOE_PACKED")?,
             env::var("PMOE_PLE")?,
-            512 << 20,
+            cache_mib << 20,
             4,
         )?;
         model.prefetch = true;
@@ -28,8 +32,24 @@ fn agent_decode() -> Result<()> {
             .tokenizer
             .encode(include_str!("../../../validation/agent.txt"), true)?;
         let mut turn = s.prefill(&ids, 32)?;
+        // Exclude prefill from layer counters. Metal timestamps cover target
+        // layers only. Worker read durations may overlap one another.
+        s.model.totals = std::array::from_fn(|layer| pmoe_runtime::LayerMetrics {
+            layer,
+            ..Default::default()
+        });
         s.generate(&mut turn, 32, |_, _| true)?;
         assert!(!turn.output.is_empty());
+        let layers = &s.model.totals;
+        println!(
+            "expert_mib={cache_mib} hits={} requests={} predicted_hits={} worker_us={} layer_us={} layer_metal_us={}",
+            layers.iter().map(|l| l.cache_hits).sum::<usize>(),
+            layers.iter().map(|l| l.requests).sum::<u64>(),
+            layers.iter().map(|l| l.prefetch_hits).sum::<usize>(),
+            layers.iter().map(|l| l.read_us).sum::<u64>(),
+            layers.iter().map(|l| l.total_us).sum::<u64>(),
+            layers.iter().map(|l| l.metal_us).sum::<u64>()
+        );
         println!(
             "draft={speculative} prompt={} prefill_us={} generated={} decode_us={} tok/s={:.3} accepted={}/{}",
             ids.len(),
@@ -42,6 +62,18 @@ fn agent_decode() -> Result<()> {
         );
         if let Some(expected) = reference.as_ref() {
             assert_eq!(expected, &turn.output);
+        }
+        if env::var_os("PMOE_CHECK_ORACLE").is_some() {
+            // First 16 greedy IDs from the portable llama.cpp agent fixture.
+            let expected = [
+                248068, 760, 1156, 369, 9859, 883, 279, 8831, 303, 220, 18600, 17670, 13, 353,
+                1459, 914,
+            ];
+            assert!(
+                turn.output.starts_with(&expected),
+                "oracle mismatch: {:?}",
+                turn.output
+            );
         }
         reference = Some(turn.output);
     }
