@@ -6,14 +6,28 @@ fn dot_preserves_scalar_rounding() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 24) as u8
     };
-    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q8_0] {
+    for kind in [
+        Kind::Q4K,
+        Kind::Q5K,
+        Kind::Q8_0,
+        Kind::IQ1M,
+        Kind::IQ2XXS,
+        Kind::IQ2XS,
+        Kind::IQ2S,
+    ] {
         for size in [256, 512, 2048, 8192] {
             for _ in 0..20 {
                 let x: Vec<_> = (0..size).map(|_| (random() as i8) as f32 / 81.).collect();
                 let mut row: Vec<_> = (0..kind.bytes(size).unwrap()).map(|_| random()).collect();
                 for b in row.chunks_exact_mut(kind.block().1) {
+                    if kind == Kind::IQ1M {
+                        for j in 0..4 {
+                            b[49 + 2 * j] = (b[49 + 2 * j] & 15) | ([0, 0, 3, 2][j] << 4);
+                        }
+                        continue;
+                    }
                     b[1] = 0x23;
-                    if kind != Kind::Q8_0 {
+                    if matches!(kind, Kind::Q4K | Kind::Q5K) {
                         b[3] = 0x21;
                     }
                 }

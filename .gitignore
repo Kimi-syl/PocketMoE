@@ -1,6 +1,8 @@
 /target/
 *.gguf
 *.pmoe
+*.ple
+*.ple3
 *.partial
 *.metallib
 *.air

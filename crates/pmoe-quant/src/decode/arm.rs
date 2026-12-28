@@ -1,6 +1,32 @@
 use super::*;
 use std::arch::aarch64::*;
 
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn dot_iq<const ONE_BIT: bool>(a: &Input<'_>, row: &[u8]) -> f32 {
+    let mut sum = 0.;
+    for (i, b) in row.chunks_exact(a.kind.block().1).enumerate() {
+        let mut acc = vdupq_n_s32(0);
+        for g in 0..16 {
+            let (lo, hi, s) = iq_pair::<ONE_BIT>(a.kind, b, g);
+            // SAFETY: each pair spans two 8-byte grids and 16 of the
+            // 256 activation bytes validated by Input::dot.
+            let (w, x) = unsafe {
+                (
+                    vcombine_s8(vld1_s8(lo.as_ptr()), vld1_s8(hi.as_ptr())),
+                    vld1q_s8(a.quant.as_ptr().add(i * 256 + g * 16)),
+                )
+            };
+            let l = vmull_s8(vget_low_s8(w), vget_low_s8(x));
+            let h = vmull_high_s8(w, x);
+            let products = vpadalq_s16(vpaddlq_s16(l), h);
+            acc = vmlaq_n_s32(acc, products, s);
+        }
+        let d = if ONE_BIT { iq1_scale(b) } else { fp(b, 0) };
+        sum += d * a.scales[i] * 0.125 * vaddvq_s32(acc) as f32;
+    }
+    sum
+}
+
 // AArch64 provides NEON on the Apple targets. Keep each block's
 // integer accumulator exact before applying its FP16 scale.
 #[target_feature(enable = "neon")]

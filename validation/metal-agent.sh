@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Manual CI only. Fetch the public model at the same revision as the CPU fixture.
+set -euo pipefail
+root="$(mktemp -d)"
+df -h "$root"
+sysctl -n machdep.cpu.brand_string
+sysctl -n hw.memsize
+base=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad
+export PMOE_PACKED="$root/first.gguf" PMOE_PLE="$root/second.gguf" PMOE_DRAFT="$root/draft.gguf" PMOE_METAL=1
+fetch() {
+    echo "Fetching $1"
+    curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 --speed-limit 100000 --speed-time 60 "$base/$1" -o "$2"
+    printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c -
+}
+test "$(df -k "$root" | tail -1 | awk '{print $4}')" -gt 23000000
+fetch MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf "$PMOE_DRAFT" 641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c
+fetch UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf "$PMOE_PACKED" 0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe
+fetch UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf "$PMOE_PLE" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+cargo test --locked --release -p pmoe-runtime --features metal --test throughput -- --ignored --nocapture

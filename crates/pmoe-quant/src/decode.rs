@@ -37,6 +37,39 @@ static XXS: [[i8; 8]; 256] = expand(include_bytes!("iq2xxs.bin"), IQ2);
 static XS: [[i8; 8]; 512] = expand(include_bytes!("iq2xs.bin"), IQ2);
 static S: [[i8; 8]; 1024] = expand(include_bytes!("iq2s.bin"), IQ2);
 static ONE: [[i8; 8]; 2048] = expand(include_bytes!("iq1s.bin"), [-1, 0, 1, 0]);
+// The high nibble selects both the grid page and the +/-1 shift.
+// Fold that adjustment into the table once, outside the hot dot loop.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+static SHIFTED: [[i8; 8]; 4096] = {
+    let mut table = [[0; 8]; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        let mut j = 0;
+        while j < 8 {
+            table[i][j] = 8 * ONE[i & 2047][j] + if i < 2048 { 1 } else { -1 };
+            j += 1;
+        }
+        i += 1;
+    }
+    table
+};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline(always)]
+fn iq_pair<const ONE_BIT: bool>(kind: Kind, b: &[u8], g: usize) -> ([i8; 8], [i8; 8], i32) {
+    if ONE_BIT {
+        let h = b[32 + g] as usize;
+        let scale = (u16at(b, 48 + 2 * (g / 4)) >> (3 * (g % 4))) & 7;
+        (
+            SHIFTED[(h & 15) * 256 + b[2 * g] as usize],
+            SHIFTED[(h >> 4) * 256 + b[2 * g + 1] as usize],
+            1 + 2 * scale as i32,
+        )
+    } else {
+        let (a, s) = iq_group(kind, b, 2 * g);
+        let (c, _) = iq_group(kind, b, 2 * g + 1);
+        (a, c, s)
+    }
+}
 pub fn grids() -> Vec<i8> {
     [&XXS[..], &XS[..], &S[..], &ONE[..]]
         .into_iter()
@@ -286,14 +319,23 @@ impl<'a> Input<'a> {
                     Q4K => return x86::dot_k::<false>(self, row),
                     Q5K => return x86::dot_k::<true>(self, row),
                     Q8_0 => return x86::dot_q8(self, row),
+                    IQ1M => return x86::dot_iq::<true>(self, row),
+                    IQ2XXS | IQ2XS | IQ2S => return x86::dot_iq::<false>(self, row),
                     _ => {}
                 }
             }
         }
         #[cfg(target_arch = "aarch64")]
-        if self.kind == Q8_0 && std::arch::is_aarch64_feature_detected!("neon") {
+        if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: runtime NEON check above and exact block counts.
-            return unsafe { arm::dot_q8(self, row) };
+            unsafe {
+                match self.kind {
+                    Q8_0 => return arm::dot_q8(self, row),
+                    IQ1M => return arm::dot_iq::<true>(self, row),
+                    IQ2XXS | IQ2XS | IQ2S => return arm::dot_iq::<false>(self, row),
+                    _ => {}
+                }
+            }
         }
         self.portable(row)
     }

@@ -1,5 +1,13 @@
 name: Verify standalone engine
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full_model:
+        description: 'Run the 22.8 GB Qwen4 Metal agent benchmark'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -27,3 +35,9 @@ jobs:
             include/pocketmoe.h
       - name: Compare real GPU kernels with CPU (requires a Metal device)
         run: cargo test --locked --release -p pmoe-metal --features metal --test parity -- --nocapture
+      - name: Check ARM expert kernels against the portable dot products
+        run: cargo test --locked --release -p pmoe-quant --test simd
+      - name: Benchmark direct and adaptive decode with Qwen4 on Metal
+        if: github.event_name == 'workflow_dispatch' && inputs.full_model
+        timeout-minutes: 35
+        run: bash validation/metal-agent.sh

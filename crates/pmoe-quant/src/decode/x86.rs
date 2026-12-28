@@ -4,6 +4,31 @@ use super::*;
 use std::arch::x86_64::*;
 
 #[target_feature(enable = "avx2")]
+pub(super) unsafe fn dot_iq<const ONE_BIT: bool>(a: &Input<'_>, row: &[u8]) -> f32 {
+    let mut sum = 0.;
+    for (i, b) in row.chunks_exact(a.kind.block().1).enumerate() {
+        let mut acc = _mm_setzero_si128();
+        for g in 0..16 {
+            let (lo, hi, s) = iq_pair::<ONE_BIT>(a.kind, b, g);
+            let w = _mm_set_epi64x(
+                i64::from_le_bytes(hi.map(|b| b as u8)),
+                i64::from_le_bytes(lo.map(|b| b as u8)),
+            );
+            // SAFETY: 16 consecutive bytes inside this 256-value block.
+            let x = unsafe { _mm_loadu_si128(a.quant.as_ptr().add(256 * i + 16 * g).cast()) };
+            // Max pair magnitude 2*128*43 fits signed 16-bit lanes.
+            let products = _mm_maddubs_epi16(_mm_abs_epi8(x), _mm_sign_epi8(w, x));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(products, _mm_set1_epi16(s as i16)));
+        }
+        let pairs = _mm_hadd_epi32(acc, acc);
+        let z = _mm_cvtsi128_si32(_mm_hadd_epi32(pairs, pairs));
+        let d = if ONE_BIT { iq1_scale(b) } else { fp(b, 0) };
+        sum += d * a.scales[i] * 0.125 * z as f32;
+    }
+    sum
+}
+
+#[target_feature(enable = "avx2")]
 pub(super) unsafe fn dot_k<const FIVE: bool>(a: &Input<'_>, row: &[u8]) -> f32 {
     let block = if FIVE { 176 } else { 144 };
     let mut lanes = _mm256_setzero_ps();
