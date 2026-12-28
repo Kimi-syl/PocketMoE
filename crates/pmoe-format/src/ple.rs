@@ -15,8 +15,42 @@ pub enum Table {
     Compact { file: File, header: [u8; HEADER] },
 }
 fn width(bits: u8) -> Result<usize> {
-    ensure!(matches!(bits, 2 | 3), "expected 2 or 3 bits");
-    Ok(8 + 16 * bits as usize)
+    match bits {
+        // 1-bit: 1 FP16 scale + 128 sign bits = 18 bytes/row (2.88 GB total)
+        1 => Ok(18),
+        // 2-bit / 3-bit: 4 block FP16 scales + 128 codes = 40 or 56 bytes/row
+        2 | 3 => Ok(8 + 16 * bits as usize),
+        _ => bail!("expected 1, 2 or 3 bits"),
+    }
+}
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7fffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7bff;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = frac | 0x800000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let mant = (m + half - 1 + ((m >> shift) & 1)) >> shift;
+        return sign | mant as u16;
+    }
+    let round = frac + 0xfff + ((frac >> 13) & 1);
+    if round & 0x800000 != 0 {
+        sign | (((e + 1) as u16) << 10)
+    } else {
+        sign | ((e as u16) << 10) | ((round >> 13) as u16)
+    }
 }
 impl Table {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -66,9 +100,28 @@ impl Table {
     }
 }
 
-// Each IQ4_NL block has one signed half scale and 16 pairs of nibbles.
-// Group adjacent codes and keep all four block scales and all row addresses.
-fn encode(src: &[u8], bits: u8, dst: &mut [u8]) {
+// Each IQ4_NL row is 4 blocks of 18 bytes (72 bytes total -> 128 floats).
+// - bits == 1: 1 FP16 mean-abs scale per 128-dim row + 128 sign bits (18 B/row).
+// - bits == 2|3: keep all 4 block scales and group adjacent IQ4_NL codes.
+fn encode(src: &[u8], bits: u8, dst: &mut [u8]) -> Result<()> {
+    if bits == 1 {
+        let mut vals = [0.0f32; 128];
+        for (row, out) in src.chunks_exact(72).zip(dst.chunks_exact_mut(18)) {
+            Kind::IQ4NL.decode(row, &mut vals)?;
+            let mean_abs = vals.iter().map(|v| v.abs()).sum::<f32>() / 128.0;
+            out[..2].copy_from_slice(&f32_to_f16(mean_abs).to_le_bytes());
+            for (byte_idx, chunk) in vals.chunks_exact(8).enumerate() {
+                let mut mask = 0u8;
+                for (bit, &v) in chunk.iter().enumerate() {
+                    if v >= 0.0 {
+                        mask |= 1 << bit;
+                    }
+                }
+                out[2 + byte_idx] = mask;
+            }
+        }
+        return Ok(());
+    }
     for (block, out) in src
         .chunks_exact(18)
         .zip(dst.chunks_exact_mut(2 + 4 * bits as usize))
@@ -82,8 +135,22 @@ fn encode(src: &[u8], bits: u8, dst: &mut [u8]) {
         }
         out[2..].copy_from_slice(&word.to_le_bytes()[..4 * bits as usize]);
     }
+    Ok(())
 }
 fn unpack(src: &[u8], bits: u8, dst: &mut [f32]) -> Result<()> {
+    if bits == 1 {
+        let mut d = [0.];
+        Kind::F16.decode(&src[..2], &mut d)?;
+        let pos = d[0];
+        let neg = -pos;
+        for (byte_idx, &mask) in src[2..18].iter().enumerate() {
+            let base = byte_idx * 8;
+            for bit in 0..8 {
+                dst[base + bit] = if (mask >> bit) & 1 != 0 { pos } else { neg };
+            }
+        }
+        return Ok(());
+    }
     let levels: &[i8] = if bits == 2 { &LEVELS2 } else { &LEVELS3 };
     for (block, out) in src
         .chunks_exact(2 + 4 * bits as usize)
@@ -144,7 +211,7 @@ pub fn convert(source: impl AsRef<Path>, dest: impl AsRef<Path>, bits: u8) -> Re
     for base in (0..ROWS).step_by(CHUNK) {
         let n = (ROWS - base).min(CHUNK);
         read_at(&a.file, t.offset + (base * 72) as u64, &mut src[..72 * n])?;
-        encode(&src[..72 * n], bits, &mut dst[..size * n]);
+        encode(&src[..72 * n], bits, &mut dst[..size * n])?;
         hash.update(&dst[..size * n]);
         out.write_all(&dst[..size * n])?;
     }
@@ -171,7 +238,7 @@ mod tests {
                 }
             }
             let mut dst = vec![0; width(bits)?];
-            encode(&src, bits, &mut dst);
+            encode(&src, bits, &mut dst)?;
             let mut values = [0.; 128];
             unpack(&dst, bits, &mut values)?;
             for (i, &v) in values.iter().enumerate() {
@@ -184,6 +251,28 @@ mod tests {
                 assert_eq!(v, level as f32 * if i / 32 % 2 == 0 { 1. } else { -1. });
             }
         }
+        // 1-bit sign + row-level FP16 scale round-trip
+        let mut src = [0; 72];
+        for (j, b) in src.chunks_exact_mut(18).enumerate() {
+            b[..2].copy_from_slice(if j % 2 == 0 { &[0, 60] } else { &[0, 188] });
+            for i in 0..16 {
+                b[i + 2] = (i | ((15 - i) << 4)) as u8;
+            }
+        }
+        let mut orig = [0.0f32; 128];
+        Kind::IQ4NL.decode(&src, &mut orig)?;
+        let mut dst = vec![0; width(1)?];
+        encode(&src, 1, &mut dst)?;
+        let mut values = [0.0f32; 128];
+        unpack(&dst, 1, &mut values)?;
+        let expected_mean = orig.iter().map(|v| v.abs()).sum::<f32>() / 128.0;
+        let mut dec_scale = [0.0f32];
+        Kind::F16.decode(&f32_to_f16(expected_mean).to_le_bytes(), &mut dec_scale)?;
+        assert!((dec_scale[0] - expected_mean).abs() < 0.05);
+        for (&o, &v) in orig.iter().zip(&values) {
+            assert_eq!(v.abs(), dec_scale[0]);
+            assert_eq!(v >= 0.0, o >= 0.0);
+        }
         Ok(())
     }
     #[test]
@@ -192,7 +281,7 @@ mod tests {
         f.write_all(MAGIC)?;
         f.write_all(&[2; HEADER - 8])?;
         assert!(Table::open(f.path()).is_err());
-        assert!(width(1).is_err());
+        assert!(width(0).is_err());
         assert!(width(4).is_err());
         Ok(())
     }
