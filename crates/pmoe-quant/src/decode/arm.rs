@@ -2,6 +2,39 @@ use super::*;
 use std::arch::aarch64::*;
 
 #[target_feature(enable = "neon")]
+pub(super) unsafe fn dot_q4(a: &Input<'_>, row: &[u8]) -> f32 {
+    let mut sum = 0.;
+    for (i, (w, x)) in row
+        .chunks_exact(18)
+        .zip(a.quant.chunks_exact(32))
+        .enumerate()
+    {
+        // SAFETY: skip the two scale bytes and load one 16-byte packed
+        // block plus the two matching 16-byte halves of its activation.
+        let (p, l, h) = unsafe {
+            (
+                vld1q_u8(w.as_ptr().add(2)),
+                vld1q_s8(x.as_ptr()),
+                vld1q_s8(x.as_ptr().add(16)),
+            )
+        };
+        let low = vsubq_s8(
+            vreinterpretq_s8_u8(vandq_u8(p, vdupq_n_u8(15))),
+            vdupq_n_s8(8),
+        );
+        let high = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(p)), vdupq_n_s8(8));
+        let z = vaddq_s16(
+            vmull_s8(vget_low_s8(low), vget_low_s8(l)),
+            vmull_high_s8(low, l),
+        );
+        let z = vmlal_s8(z, vget_low_s8(high), vget_low_s8(h));
+        let z = vmlal_high_s8(z, high, h);
+        sum += vaddlvq_s16(z) as f32 * fp(w, 0) * a.scales[i];
+    }
+    sum
+}
+
+#[target_feature(enable = "neon")]
 pub(super) unsafe fn dot_iq<const ONE_BIT: bool>(a: &Input<'_>, row: &[u8]) -> f32 {
     let mut sum = 0.;
     for (i, b) in row.chunks_exact(a.kind.block().1).enumerate() {

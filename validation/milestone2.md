@@ -45,3 +45,21 @@ decode_tok_s, accepted/proposed, cache hits, free memory and total layer time.
 Summed asynchronous read times overlap and cannot be subtracted from elapsed
 time. Compare packed and unpacked files separately. Repeat at actual 2K, 50K
 and 96K depth before claiming long-context performance.
+
+## CPU kernels and deep attention
+
+After adding SIMD expert kernels and paired query heads, the same short
+Windows test produced 5.19 tokens/s direct and 4.28 adaptive. The two paths
+generated identical tokens. The original weights still matched all 64 saved
+llama.cpp greedy decisions and all reported logit cosines were 1.0.
+
+For a separate attention microbenchmark set PMOE_PACKED to shard one or
+its packed equivalent and run
+
+    cargo test --release -p pmoe-runtime --lib synthetic_deep_qsa -- --ignored --nocapture
+
+The fixture uses real layer 3 weights and deterministic synthetic KV and
+indexer data at depth 98,300. The Windows median fell from 4.158 ms to
+3.527 ms for a single attention layer, with the same output fingerprint
+1548543d3c3031d8. This excludes prefill, the main QKV and output projections,
+and the other layers. Full-context device throughput remains unmeasured.

@@ -2,7 +2,7 @@
 
 PocketMoE is an experimental local inference engine for the two-shard Qwen4-35B-A3B IQ1_M GGUF and its DFlash2 draft. The Rust workspace owns model loading, BPE, execution, sequence memory, checkpoints, and the C ABI. No engine target links llama.cpp or ggml. The optional comparison executable in `validation/` runs separately.
 
-The target is text and agent inference on an iPad Air M2. This is a development build. The CPU reference produces greedy output. Device throughput, thermal stability and sustained 96k-depth operation are unverified. The 30 tokens/s target is a goal.
+The target is text and agent inference on an iPad Air M2. This is a development build. The CPU reference produces greedy output. Device throughput, thermal stability and sustained 96k-depth operation are unverified. The 30 tokens/s target is a goal. See [Milestone 2 measurements](validation/milestone2.md) and [optional compact storage](validation/compact.md).
 
 ## Build and run
 
@@ -28,7 +28,7 @@ The CLI measures prefill separately using 8-token batched passes. The first outp
 - KV and indexer pages are allocated in 64-token increments. At 98,304 tokens they occupy 675 MiB, plus about 63 MiB of recurrent state. The optional DFlash2 model, dense matrices, allocator overhead and expert slots require additional memory.
 - Sessions reuse append-only prefixes. A changed prompt can reuse a compatible saved prefix. Other edits require replay because recurrent state cannot be truncated like KV. Chat compaction retains the system instructions and newest exchanges. Callers can disable compaction and handle overflow themselves.
 - Saving writes newly dirty pages, then atomically publishes a manifest with the complete FP32 recurrent state. Restoring starts with a cold draft history. Checkpoints contain prompt tokens and model state in plaintext. Use one private app directory per session and one writer per directory.
-- The Metal backend dispatches quantized projections and groups routed expert projections into two command buffers per layer. The CPU handles activation quantization, attention, recurrence, routing and the remaining control flow. Concurrent CPU execution of missed experts is deferred.
+- The Metal backend reuses weights across up to four tokens and groups up to 64 routed token/expert pairs in two command buffers. The CPU handles activation quantization, attention, recurrence and routing. When at least 16 experts are pinned and just one single-use expert is still loading, the CPU handles that expert concurrently with the Metal batch. The CPU IQ kernels use NEON or AVX2 when available.
 
 ## Apple integration
 

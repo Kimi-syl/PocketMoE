@@ -8,6 +8,7 @@ fn dot_preserves_scalar_rounding() {
     };
     for kind in [
         Kind::Q4K,
+        Kind::Q4_0,
         Kind::Q5K,
         Kind::Q8_0,
         Kind::IQ1M,

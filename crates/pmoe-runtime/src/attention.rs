@@ -5,6 +5,61 @@ use pmoe_memory::Sequence;
 use pmoe_quant::{Input, Kind};
 use rayon::prelude::*;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires Qwen4 shard one and about 700 MiB of KV pages"]
+    fn synthetic_deep_qsa() -> Result<()> {
+        let a = Archive::open(std::env::var("PMOE_PACKED")?)?;
+        let qsa = Qsa::load(&a, 3)?;
+        let mut seq = Sequence::new(98304)?;
+        let mut seed = 7u32;
+        let data: Vec<_> = (0..131072)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / 8388608. - 1.
+            })
+            .collect();
+        let pos = 98299;
+        for i in 0..pos {
+            let row = &data[(i * 197) % 128000..];
+            seq.store_at(0, i, &row[..512], &row[512..1024], &row[1024..1152])?;
+            if i % 4 == 3 {
+                seq.store_pool_at(0, i, &row[1152..1280])?;
+            }
+        }
+        let mut samples = Vec::new();
+        let mut fingerprint = 0u64;
+        for i in 0..16 {
+            let x = &data[i * 256..];
+            let start = std::time::Instant::now();
+            let y = qsa.attend_one(
+                &x[..2048],
+                x[..8192].to_vec(),
+                x[..512].to_vec(),
+                x[512..1024].to_vec(),
+                &x[1024..1152],
+                &mut seq,
+                0,
+                pos,
+            )?;
+            samples.push(start.elapsed().as_micros());
+            assert!(y.iter().all(|a| a.is_finite()));
+            for v in y {
+                fingerprint = fingerprint.rotate_left(9) ^ v.to_bits() as u64;
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "synthetic QSA one layer depth={} median_us={} fingerprint={fingerprint:x}",
+            pos + 1,
+            samples[8]
+        );
+        Ok(())
+    }
+}
+
 pub struct Qsa {
     q: Matrix,
     k: Matrix,
@@ -67,11 +122,21 @@ impl Qsa {
             norm(h, &self.iqn);
             rope(h, count - 1);
         }
+        // Transpose once per query so four independent FP64 accumulators
+        // can run together without changing the order within a head.
+        let query: [[f32; 4]; 128] =
+            std::array::from_fn(|j| std::array::from_fn(|h| q[128 * h + j]));
         let scores: Vec<f32> = (0..pools)
             .into_par_iter()
             .map(|p| {
                 let k = seq.index(slot, p * 4 + 3, true);
-                q.chunks_exact(128).map(|h| dot(&k, h).max(0.)).sum::<f32>()
+                let mut sums = [0f64; 4];
+                for (&v, qs) in k.iter().zip(&query) {
+                    for h in 0..4 {
+                        sums[h] += (v * qs[h]) as f64;
+                    }
+                }
+                sums.into_iter().map(|x| (x as f32).max(0.)).sum::<f32>()
             })
             .collect();
         let mut picked = top(&scores, 512);
@@ -104,46 +169,59 @@ impl Qsa {
         seq.store_at(slot, pos, &k, &v, ik)?;
         let visible = self.select_at(x, seq, slot, pos)?;
         let mut y = vec![0.; 4096];
-        y.par_chunks_exact_mut(256)
-            .zip(q.par_chunks_exact_mut(512))
+        // Neighboring query heads share the same KV head. Read and decode
+        // each value once per pair while preserving online softmax order.
+        y.par_chunks_exact_mut(512)
+            .zip(q.par_chunks_exact_mut(1024))
             .enumerate()
-            .for_each(|(h, (out, row))| {
-                let (query, gate) = row.split_at_mut(256);
-                norm(query, &self.qn);
-                rope(query, pos);
-                hadamard(query);
-                let input = Input::new(Kind::Q4_0, query);
-                let mut peak = f32::NEG_INFINITY;
-                let mut mass = 0f32;
+            .for_each(|(pair, (outputs, rows))| {
+                let (left, right) = rows.split_at_mut(512);
+                let prep = |row: &mut [f32]| {
+                    norm(row, &self.qn);
+                    rope(row, pos);
+                    hadamard(row);
+                };
+                let (q0, g0) = left.split_at_mut(256);
+                let (q1, g1) = right.split_at_mut(256);
+                prep(q0);
+                prep(q1);
+                let inputs = [Input::new(Kind::Q4_0, q0), Input::new(Kind::Q4_0, q1)];
+                let mut peaks = [f32::NEG_INFINITY; 2];
+                let mut masses = [0f32; 2];
                 let mut value = [0.; 256];
                 for &t in &visible {
-                    let score = input.dot(seq.kv(slot, t, h / 8, false)) / 16.;
-                    if score > peak {
-                        let factor = (peak - score).exp();
-                        for a in &mut *out {
-                            *a *= factor;
-                        }
-                        mass *= factor;
-                        peak = score;
-                    }
-                    let prob = (score - peak).exp();
-                    mass += prob;
+                    let key = seq.kv(slot, t, pair / 4, false);
                     Kind::Q4_0
-                        .decode(seq.kv(slot, t, h / 8, true), &mut value)
+                        .decode(seq.kv(slot, t, pair / 4, true), &mut value)
                         .unwrap();
-                    for (a, b) in out.iter_mut().zip(value) {
-                        *a += prob * b;
+                    for (j, out) in outputs.chunks_exact_mut(256).enumerate() {
+                        let score = inputs[j].dot(key) / 16.;
+                        if score > peaks[j] {
+                            let factor = (peaks[j] - score).exp();
+                            for a in &mut *out {
+                                *a *= factor;
+                            }
+                            masses[j] *= factor;
+                            peaks[j] = score;
+                        }
+                        let prob = (score - peaks[j]).exp();
+                        masses[j] += prob;
+                        for (a, b) in out.iter_mut().zip(&value) {
+                            *a += prob * b;
+                        }
                     }
                 }
-                let scale = mass.recip();
-                for a in &mut *out {
-                    *a *= scale;
-                }
-                for v in out.chunks_exact_mut(64) {
-                    hadamard(v);
-                }
-                for (a, b) in out.iter_mut().zip(gate) {
-                    *a *= sigmoid(*b);
+                for ((out, gate), mass) in outputs.chunks_exact_mut(256).zip([g0, g1]).zip(masses) {
+                    let scale = mass.recip();
+                    for a in &mut *out {
+                        *a *= scale;
+                    }
+                    for v in out.chunks_exact_mut(64) {
+                        hadamard(v);
+                    }
+                    for (a, b) in out.iter_mut().zip(gate) {
+                        *a *= sigmoid(*b);
+                    }
                 }
             });
         Ok(y)

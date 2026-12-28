@@ -319,6 +319,7 @@ impl<'a> Input<'a> {
                     Q4K => return x86::dot_k::<false>(self, row),
                     Q5K => return x86::dot_k::<true>(self, row),
                     Q8_0 => return x86::dot_q8(self, row),
+                    Q4_0 => return x86::dot_q4(self, row),
                     IQ1M => return x86::dot_iq::<true>(self, row),
                     IQ2XXS | IQ2XS | IQ2S => return x86::dot_iq::<false>(self, row),
                     _ => {}
@@ -331,6 +332,7 @@ impl<'a> Input<'a> {
             unsafe {
                 match self.kind {
                     Q8_0 => return arm::dot_q8(self, row),
+                    Q4_0 => return arm::dot_q4(self, row),
                     IQ1M => return arm::dot_iq::<true>(self, row),
                     IQ2XXS | IQ2XS | IQ2S => return arm::dot_iq::<false>(self, row),
                     _ => {}
