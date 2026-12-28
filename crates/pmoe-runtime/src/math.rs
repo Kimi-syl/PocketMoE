@@ -53,6 +53,9 @@ impl Matrix {
         }
         projection(&self.shape, &self.data, x)
     }
+    pub fn many(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        self.mv_batch(&xs.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
     pub fn mv_batch(&self, xs: &[&[f32]]) -> Vec<Vec<f32>> {
         if xs.is_empty() {
             return vec![];
@@ -66,7 +69,7 @@ impl Matrix {
             && pmoe_metal::supported(self.shape.kind)
             && rows >= 256
             && xs.len() <= 16
-            && out_bytes.saturating_mul(xs.len()) <= 2 * 1024 * 1024
+            && out_bytes.saturating_mul(xs.len()) <= 8 * 1024 * 1024
         {
             let jobs: Vec<_> = xs
                 .iter()

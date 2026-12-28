@@ -12,7 +12,7 @@ struct Job {
     const float *d;
     float *result;
 };
-struct Params { uint32_t kind, rows, cols, stride, offset; };
+struct Params { uint32_t kind, rows, cols, stride, offset, tokens, qStep, dStep, oStep; };
 id<MTLDevice> device;
 id<MTLCommandQueue> queue;
 id<MTLComputePipelineState> pipeline;
@@ -37,9 +37,9 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         }
         queue = [device newCommandQueue];
         grids = [device newBufferWithBytes:bytes length:size options:MTLResourceStorageModeShared];
-        activation = [device newBufferWithLength:192*1024 options:MTLResourceStorageModeShared];
+        activation = [device newBufferWithLength:256*1024 options:MTLResourceStorageModeShared];
         scales = [device newBufferWithLength:32*1024 options:MTLResourceStorageModeShared];
-        output = [device newBufferWithLength:2*1024*1024 options:MTLResourceStorageModeShared];
+        output = [device newBufferWithLength:8*1024*1024 options:MTLResourceStorageModeShared];
         return queue && grids && activation && scales && output;
     }
 }
@@ -58,13 +58,14 @@ extern "C" void pm_gpu_free(void *handle) {
 extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
     @autoreleasepool {
         std::lock_guard<std::mutex> guard(lock);
-        if (!count || count>16) return false;
-        size_t qCursor=0, dCursor=0, oCursor=0, offsets[16]={};
+        if (!count || count>128) return false;
+        size_t qCursor=0, dCursor=0, oCursor=0, offsets[128]={};
         id<MTLCommandBuffer> command = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         if (!encoder) return false;
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:grids offset:0 atIndex:4];
+        size_t remaining=0;
         for (size_t i=0; i<count; ++i) {
             const Job &j = jobs[i];
             id<MTLBuffer> weights = (__bridge id<MTLBuffer>)j.handle;
@@ -77,7 +78,21 @@ extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
             std::memcpy((char *)activation.contents+qCursor,j.q,j.cols);
             std::memcpy((char *)scales.contents+dCursor,j.d,dBytes);
             offsets[i]=oCursor;
-            Params p = {j.kind,j.rows,j.cols,j.stride,j.offset};
+            // Consecutive projections sharing the same matrix reuse one
+            // SIMD group's weight loads. All uploads finish before commit.
+            if (remaining) {
+                --remaining;
+                qCursor+=align256(j.cols); dCursor+=align256(dBytes); oCursor+=align256(oBytes);
+                continue;
+            }
+            while (remaining<3 && i+remaining+1<count) {
+                const Job &other=jobs[i+remaining+1];
+                if (other.handle!=j.handle || other.offset!=j.offset || other.kind!=j.kind ||
+                    other.cols!=j.cols || other.rows!=j.rows || other.stride!=j.stride) break;
+                ++remaining;
+            }
+            Params p = {j.kind,j.rows,j.cols,j.stride,j.offset,uint32_t(remaining+1),
+                        uint32_t(align256(j.cols)),uint32_t(align256(dBytes)/4),uint32_t(align256(oBytes)/4)};
             [encoder setBuffer:weights offset:0 atIndex:0];
             [encoder setBuffer:activation offset:qCursor atIndex:1];
             [encoder setBuffer:scales offset:dCursor atIndex:2];

@@ -67,15 +67,41 @@ fn projections_on_real_gpu() -> Result<()> {
                 x,
             })
             .collect();
-        for (job_idx, (output, exp)) in batch(&jobs)?.into_iter().zip(&expected).enumerate() {
-            assert_eq!(output.len(), exp.len());
-            for (i, (cpu, gpu)) in exp.iter().zip(output).enumerate() {
-                assert!(
-                    (cpu - gpu).abs() <= 1e-5 * (1. + cpu.abs()),
-                    "{k:?} job {job_idx} row {i}: {cpu} vs {gpu}"
-                );
+        for count in [1, 2, 3, 7, 16] {
+            for (job_idx, (output, exp)) in batch(&jobs[..count])?
+                .into_iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                assert_eq!(output.len(), exp.len());
+                for (i, (cpu, gpu)) in exp.iter().zip(output).enumerate() {
+                    assert!(
+                        (cpu - gpu).abs() <= 1e-5 * (1. + cpu.abs()),
+                        "{k:?} job {job_idx} row {i}: {cpu} vs {gpu}"
+                    );
+                }
             }
         }
     }
+    // Exercise the full vocabulary output footprint with narrow test rows.
+    let rows = 248320;
+    let weights = Buffer::new(rows * 34)?;
+    let x = [1.0; 32];
+    let jobs: Vec<_> = (0..8)
+        .map(|_| Job {
+            buffer: &weights,
+            offset: 0,
+            rows,
+            kind: Kind::Q8_0,
+            x: &x,
+        })
+        .collect();
+    let outputs = batch(&jobs)?;
+    assert_eq!(outputs.len(), 8);
+    assert!(
+        outputs
+            .iter()
+            .all(|v| v.len() == rows && v.iter().all(|&x| x == 0.))
+    );
     Ok(())
 }

@@ -155,11 +155,12 @@ impl Block {
             .enumerate()
             .map(|(i, r)| self.kv(r, pos + i))
             .collect();
-        let outputs: Vec<_> = x
-            .iter()
+        let outputs: Vec<_> = self
+            .q
+            .many(&x)
+            .into_iter()
             .enumerate()
-            .map(|(i, r)| {
-                let mut query = self.q.mv(r);
+            .map(|(i, mut query)| {
                 let mut out = vec![0.; 2048];
                 let skip = (self.context.len() + i + 1).saturating_sub(SWA);
                 for (head, (q, dst)) in query
@@ -181,9 +182,10 @@ impl Block {
                         }
                     }
                 }
-                self.out.mv(&out)
+                out
             })
             .collect();
+        let outputs = self.out.many(&outputs);
         let mut hidden = self.attn.apply(&outputs, &coeff, 1);
         for (residual, n) in h.iter_mut().zip(&mut hidden) {
             for (a, b) in residual.iter_mut().zip(n.iter_mut()) {
@@ -194,16 +196,26 @@ impl Block {
         }
         let coeff: Vec<_> = hidden.iter().map(|r| self.ffn.proj.mv(r)).collect();
         let inputs = self.ffn.apply(&hidden, &coeff, 0);
-        let outputs: Vec<_> = inputs
-            .par_iter()
-            .map(|r| {
-                let mut gate = self.gate.mv(r);
-                for (g, u) in gate.iter_mut().zip(self.up.mv(r)) {
+        let outputs: Vec<_> = if pmoe_metal::active() {
+            let mut gates = self.gate.many(&inputs);
+            for (gate, up) in gates.iter_mut().zip(self.up.many(&inputs)) {
+                for (g, u) in gate.iter_mut().zip(up) {
                     *g = silu(*g) * u;
                 }
-                self.down.mv(&gate)
-            })
-            .collect();
+            }
+            self.down.many(&gates)
+        } else {
+            inputs
+                .par_iter()
+                .map(|r| {
+                    let mut gate = self.gate.mv(r);
+                    for (g, u) in gate.iter_mut().zip(self.up.mv(r)) {
+                        *g = silu(*g) * u;
+                    }
+                    self.down.mv(&gate)
+                })
+                .collect()
+        };
         for (row, y) in h.iter_mut().zip(self.ffn.apply(&outputs, &coeff, 1)) {
             for (a, b) in row.iter_mut().zip(y) {
                 *a += b;
@@ -323,7 +335,14 @@ impl Draft {
         let mut prev = anchor;
         for row in &mut h[1..] {
             norm(row, &self.gamma);
-            let logits = m.output.mv(row);
+        }
+        let failures = pmoe_metal::failures();
+        let scores_batch = m.output.many(&h[1..]);
+        ensure!(
+            pmoe_metal::failures() == failures,
+            "draft projection failed"
+        );
+        for (row, logits) in h[1..].iter().zip(scores_batch) {
             let candidates = top(&logits, 16);
             let mut gate = self.selector.mv(row);
             for (v, p) in gate.iter_mut().zip(lookup(&self.prev, prev)?) {
@@ -427,9 +446,23 @@ impl Draft {
         })?;
         let mut verified = Vec::with_capacity(b);
         let mut next = eos;
+        // Score four candidates per weight pass. Keep early exit on CPU.
+        let mut scores = Vec::new().into_iter();
         for j in 0..b {
-            let logits = m.logits_for(&hs[j])?;
-            let exact = greedy(&logits)?;
+            if scores.len() == 0 {
+                if pmoe_metal::active() {
+                    let failures = pmoe_metal::failures();
+                    let mixed = m.head.mix_batch(&hs[j..(j + 4).min(b)]).0;
+                    scores = m.output.many(&mixed).into_iter();
+                    ensure!(
+                        pmoe_metal::failures() == failures,
+                        "verify projection failed"
+                    );
+                } else {
+                    scores = vec![m.logits_for(&hs[j])?].into_iter();
+                }
+            }
+            let exact = greedy(&scores.next().unwrap())?;
             verified.push(ids[j]);
             if j + 1 == b || exact == eos || guesses.get(j) != Some(&exact) {
                 next = exact;

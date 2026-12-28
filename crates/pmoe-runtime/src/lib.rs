@@ -258,13 +258,7 @@ impl Model {
                     self.ple.forward_record(h, seq, &emb, rec);
                 }
             }
-            let mut mixed = Vec::with_capacity(b);
-            let mut attn_injects = Vec::with_capacity(b);
-            for h in &hs {
-                let (m, inj) = l.attn_mix.mix(h);
-                mixed.push(m);
-                attn_injects.push(inj);
-            }
+            let (mixed, attn_injects) = l.attn_mix.mix_batch(&hs);
             let attn_ys = match &l.attn {
                 Attention::Delta(d) => {
                     let slot = i - i / 4;
@@ -276,13 +270,7 @@ impl Model {
             for ((h, y), inj) in hs.iter_mut().zip(&attn_ys).zip(&attn_injects) {
                 combine(h, y, inj);
             }
-            let mut ffn_inputs = Vec::with_capacity(b);
-            let mut ffn_injects = Vec::with_capacity(b);
-            for h in &hs {
-                let (inp, inj) = l.ffn_mix.mix(h);
-                ffn_inputs.push(inp);
-                ffn_injects.push(inj);
-            }
+            let (ffn_inputs, ffn_injects) = l.ffn_mix.mix_batch(&hs);
             let next = if self.prefetch {
                 self.layers.get(i + 1).map(|l| &l.moe)
             } else {

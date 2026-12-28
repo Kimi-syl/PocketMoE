@@ -97,7 +97,7 @@ pub fn supported(k: Kind) -> bool {
 }
 pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     ensure!(
-        active() && !jobs.is_empty() && jobs.len() <= 16,
+        active() && !jobs.is_empty() && jobs.len() <= 128,
         "invalid Metal dispatch"
     );
     for j in jobs {

@@ -23,6 +23,40 @@ impl Mixer {
             up: Matrix::load(m, &path("up"), 256, 8192)?,
         })
     }
+    pub fn mix_batch(&self, xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        if !pmoe_metal::active() || xs.len() < 2 {
+            return xs.iter().map(|x| self.mix(x)).unzip();
+        }
+        let mut ns = xs.to_vec();
+        for n in &mut ns {
+            for (s, w) in n.chunks_exact_mut(2048).zip(self.gamma.chunks_exact(2048)) {
+                norm(s, w);
+            }
+        }
+        let mut zs = self.down.many(&ns);
+        for z in &mut zs {
+            for a in &mut z[..256] {
+                *a = silu(*a * 0.25);
+            }
+        }
+        let gates = self
+            .up
+            .mv_batch(&zs.iter().map(|z| &z[..256]).collect::<Vec<_>>());
+        ns.into_iter()
+            .zip(zs)
+            .zip(gates)
+            .map(|((n, z), gate)| {
+                let mut mixed = vec![0.; 2048];
+                for j in 0..8192 {
+                    mixed[j % 2048] += 0.25 * n[j] * sigmoid(gate[j]);
+                }
+                (
+                    mixed,
+                    z[256..].iter().map(|a| 2. * sigmoid(*a * 0.25)).collect(),
+                )
+            })
+            .unzip()
+    }
     pub fn mix(&self, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let mut n = x.to_vec();
         for (s, w) in n.chunks_exact_mut(2048).zip(self.gamma.chunks_exact(2048)) {
@@ -212,7 +246,7 @@ impl Moe {
         let read_us: u64 = guards.iter().map(|g| g.1.as_micros() as u64).sum();
         let [gate, up, down] = &self.weights;
         let mut hidden = Vec::with_capacity(pairs.len());
-        for chunk in pairs.chunks(8) {
+        for chunk in pairs.chunks(64) {
             let mut jobs = Vec::with_capacity(chunk.len() * 2);
             for &(u, t) in chunk {
                 jobs.push(Job {
@@ -222,6 +256,8 @@ impl Moe {
                     rows: gate.rows(),
                     x: &xs[t],
                 });
+            }
+            for &(u, t) in chunk {
                 jobs.push(Job {
                     buffer: guards[u].buffer(),
                     offset: gate.plane_size(),
@@ -230,13 +266,12 @@ impl Moe {
                     x: &xs[t],
                 });
             }
-            let mut projected = batch(&jobs)?.into_iter();
-            for _ in chunk {
-                hidden.push(swiglu(projected.next().unwrap(), projected.next().unwrap()));
-            }
+            let mut gates = batch(&jobs)?;
+            let ups = gates.split_off(chunk.len());
+            hidden.extend(gates.into_iter().zip(ups).map(|(g, u)| swiglu(g, u)));
         }
         let mut outputs = Vec::with_capacity(pairs.len());
-        for (chunk, h_chunk) in pairs.chunks(16).zip(hidden.chunks(16)) {
+        for (chunk, h_chunk) in pairs.chunks(64).zip(hidden.chunks(64)) {
             let jobs: Vec<_> = chunk
                 .iter()
                 .zip(h_chunk)
