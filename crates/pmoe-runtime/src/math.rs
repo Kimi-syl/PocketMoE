@@ -53,6 +53,38 @@ impl Matrix {
         }
         projection(&self.shape, &self.data, x)
     }
+    /// Encode independent projections in matrix-major order so adjacent
+    /// tokens can reuse weights and the caller waits for one command buffer.
+    pub fn group<const N: usize>(matrices: [&Self; N], xs: &[&[f32]]) -> [Vec<Vec<f32>>; N] {
+        if pmoe_metal::active()
+            && !xs.is_empty()
+            && xs.len() <= 8
+            && N <= 3
+            && matrices.iter().all(|m| {
+                pmoe_metal::supported(m.shape.kind)
+                    && m.shape.rows() <= 8192
+                    && m.shape.dims[0] <= 8192
+            })
+        {
+            let mut jobs = Vec::with_capacity(N * xs.len());
+            for m in matrices {
+                for &x in xs {
+                    jobs.push(pmoe_metal::Job {
+                        buffer: &m.data,
+                        kind: m.shape.kind,
+                        offset: 0,
+                        rows: m.shape.rows(),
+                        x,
+                    });
+                }
+            }
+            if let Ok(rows) = pmoe_metal::batch(&jobs) {
+                let mut rows = rows.into_iter();
+                return std::array::from_fn(|_| rows.by_ref().take(xs.len()).collect());
+            }
+        }
+        matrices.map(|m| m.mv_batch(xs))
+    }
     pub fn many(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         self.mv_batch(&xs.iter().map(Vec::as_slice).collect::<Vec<_>>())
     }

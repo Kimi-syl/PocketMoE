@@ -67,6 +67,27 @@ fn projections_on_real_gpu() -> Result<()> {
                 x,
             })
             .collect();
+        if k == Kind::IQ1M {
+            // Eight tokens x eight experts x gate/up. Alternate offsets
+            // to exercise boundaries between projections sharing a buffer.
+            let jobs: Vec<_> = (0..128)
+                .map(|i| Job {
+                    kind: k,
+                    rows: 64,
+                    offset: 4096 + ((i / 3) % 2) * 64 * stride,
+                    buffer: &buffer,
+                    x: &xs[i % 8],
+                })
+                .collect();
+            let result = batch(&jobs)?;
+            assert_eq!(result.len(), 128);
+            for (i, got) in result.iter().enumerate() {
+                let first = ((i / 3) % 2) * 64;
+                for (cpu, gpu) in expected[i % 8][first..first + 64].iter().zip(got) {
+                    assert!((cpu - gpu).abs() <= 1e-5 * (1. + cpu.abs()));
+                }
+            }
+        }
         for count in [1, 2, 3, 7, 16] {
             for (job_idx, (output, exp)) in batch(&jobs[..count])?
                 .into_iter()

@@ -74,17 +74,35 @@ impl Drop for Shared {
     }
 }
 pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
-    let inputs: Vec<_> = jobs.iter().map(|j| Input::new(j.kind, j.x)).collect();
+    // A token fans out to eight experts and both gate/up projections.
+    // Only reuse identical live slices with the same quantization kind.
+    let mut inputs = Vec::with_capacity(jobs.len());
+    let mut unique: Vec<&Job<'_>> = Vec::new();
+    let indices: Vec<_> = jobs
+        .iter()
+        .map(|j| {
+            if let Some(i) = unique
+                .iter()
+                .position(|a| a.kind == j.kind && std::ptr::eq(a.x, j.x))
+            {
+                return i;
+            }
+            let i = inputs.len();
+            unique.push(j);
+            inputs.push(Input::new(j.kind, j.x));
+            i
+        })
+        .collect();
     let mut result: Vec<_> = jobs.iter().map(|j| vec![0.; j.rows]).collect();
     let raw: Vec<_> = jobs
         .iter()
-        .zip(&inputs)
+        .zip(indices)
         .zip(&mut result)
         .map(|((j, a), r)| -> Result<_> {
             let Allocation::Shared(buf) = &j.buffer.inner else {
                 anyhow::bail!("matrix created before Metal activation")
             };
-            let (q, d) = a.quantized();
+            let (q, d) = inputs[a].quantized();
             Ok(RawJob {
                 handle: buf.handle.as_ptr(),
                 offset: j.offset.try_into()?,

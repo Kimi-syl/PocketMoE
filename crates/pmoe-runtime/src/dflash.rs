@@ -136,10 +136,10 @@ impl Block {
         })
     }
     fn kv_batch(&self, xs: &[Vec<f32>], pos: usize) -> Vec<Pair> {
-        self.k
-            .many(xs)
-            .into_iter()
-            .zip(self.v.many(xs))
+        let refs: Vec<_> = xs.iter().map(Vec::as_slice).collect();
+        let [keys, values] = Matrix::group([&self.k, &self.v], &refs);
+        keys.into_iter()
+            .zip(values)
             .enumerate()
             .map(|(i, (mut k, v))| {
                 for row in k.chunks_exact_mut(128) {
@@ -155,7 +155,7 @@ impl Block {
         for row in &mut x {
             norm(row, &self.gamma);
         }
-        let coeff: Vec<_> = x.iter().map(|r| self.attn.proj.mv(r)).collect();
+        let coeff = self.attn.proj.many(&x);
         let x = self.attn.apply(&x, &coeff, 0);
         let noise = self.kv_batch(&x, pos);
         let outputs: Vec<_> = self
@@ -197,11 +197,12 @@ impl Block {
             }
             norm(n, &self.ffn_gamma);
         }
-        let coeff: Vec<_> = hidden.iter().map(|r| self.ffn.proj.mv(r)).collect();
+        let coeff = self.ffn.proj.many(&hidden);
         let inputs = self.ffn.apply(&hidden, &coeff, 0);
         let outputs: Vec<_> = if pmoe_metal::active() {
-            let mut gates = self.gate.many(&inputs);
-            for (gate, up) in gates.iter_mut().zip(self.up.many(&inputs)) {
+            let refs: Vec<_> = inputs.iter().map(Vec::as_slice).collect();
+            let [mut gates, ups] = Matrix::group([&self.gate, &self.up], &refs);
+            for (gate, up) in gates.iter_mut().zip(ups) {
                 for (g, u) in gate.iter_mut().zip(up) {
                     *g = silu(*g) * u;
                 }

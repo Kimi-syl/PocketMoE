@@ -201,7 +201,8 @@ impl Moe {
         }
         let shared = || {
             let [g, u, d] = &self.shared;
-            let mut out = d.mv(&swiglu(g.mv(x), u.mv(x)));
+            let [gate, up] = Matrix::group([g, u], &[x]).map(|mut rows| rows.pop().unwrap());
+            let mut out = d.mv(&swiglu(gate, up));
             let alpha = sigmoid(self.shared_gate.mv(x)[0]);
             out.iter_mut().for_each(|v| *v *= alpha);
             out
@@ -302,7 +303,6 @@ impl Moe {
             return Ok(vec![self.forward(&xs[0], ring, next, stats)?]);
         }
         ring.begin_layer(self.id);
-        let mut selected: Vec<Vec<usize>> = Vec::with_capacity(b);
         let mut weights: Vec<Vec<f32>> = Vec::with_capacity(b);
         // Map unique expert id -> index in `unique` and list of (token_idx, slot_pos 0..8).
         let mut unique: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
@@ -322,7 +322,6 @@ impl Moe {
                     unique.push((eid, vec![(t, slot_pos)]));
                 }
             }
-            selected.push(sel);
             weights.push(w);
         }
         let mut slot_outputs: Vec<[Option<Vec<f32>>; 8]> =
@@ -332,8 +331,7 @@ impl Moe {
         let run_shared = || -> Vec<Vec<f32>> {
             let [g, u, d] = &self.shared;
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-            let gs = g.mv_batch(&refs);
-            let us = u.mv_batch(&refs);
+            let [gs, us] = Matrix::group([g, u], &refs);
             let hs: Vec<Vec<f32>> = gs.into_iter().zip(us).map(|(a, b)| swiglu(a, b)).collect();
             let h_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
             let mut outs = d.mv_batch(&h_refs);
@@ -435,7 +433,6 @@ impl Moe {
             }
             ys.push(y);
         }
-        let _ = selected;
         Ok(ys)
     }
 }
