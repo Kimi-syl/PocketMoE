@@ -89,6 +89,26 @@ pub struct Job<'a> {
     pub kind: Kind,
     pub x: &'a [f32],
 }
+pub struct MoeExpertTask<'a> {
+    pub buffer: &'a Buffer,
+    pub gate_offset: usize,
+    pub up_offset: usize,
+    pub down_offset: usize,
+    pub gate_kind: Kind,
+    pub up_kind: Kind,
+    pub down_kind: Kind,
+    pub token: usize,
+    pub weight: f32,
+}
+pub struct MoeSharedSpec<'a> {
+    pub gate_buf: &'a Buffer,
+    pub up_buf: &'a Buffer,
+    pub down_buf: &'a Buffer,
+    pub gate_kind: Kind,
+    pub up_kind: Kind,
+    pub down_kind: Kind,
+    pub alphas: &'a [f32],
+}
 pub fn supported(k: Kind) -> bool {
     matches!(
         k,
@@ -127,4 +147,122 @@ pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     anyhow::bail!("no Metal device")
+}
+
+/// Fused on-GPU MoE execution: gate+up -> SwiGLU+quant -> down -> weighted sum
+/// across routed experts (and optional shared expert) in one Metal command buffer.
+pub fn moe(
+    xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+) -> Result<Vec<Vec<f32>>> {
+    ensure!(
+        active() && !xs.is_empty() && xs.len() <= 8 && !tasks.is_empty() && tasks.len() <= 64,
+        "invalid Metal MoE dispatch"
+    );
+    for x in xs {
+        ensure!(x.len() == 2048, "MoE input must be 2048 floats");
+    }
+    let routed_gate_kind = tasks[0].gate_kind;
+    let routed_down_kind = tasks[0].down_kind;
+    for t in tasks {
+        ensure!(
+            t.token < xs.len()
+                && supported(t.gate_kind)
+                && supported(t.up_kind)
+                && supported(t.down_kind)
+                && t.gate_kind.block().0 == routed_gate_kind.block().0
+                && t.up_kind.block().0 == routed_gate_kind.block().0
+                && (t.down_kind == Kind::Q8_0) == (routed_down_kind == Kind::Q8_0),
+            "unsupported Metal MoE expert format"
+        );
+        let gb = t.gate_kind.bytes(2048)? * 512;
+        let ub = t.up_kind.bytes(2048)? * 512;
+        let db = t.down_kind.bytes(512)? * 2048;
+        ensure!(
+            t.gate_offset
+                .checked_add(gb)
+                .is_some_and(|n| n <= t.buffer.len())
+                && t.up_offset
+                    .checked_add(ub)
+                    .is_some_and(|n| n <= t.buffer.len())
+                && t.down_offset
+                    .checked_add(db)
+                    .is_some_and(|n| n <= t.buffer.len()),
+            "MoE expert slice outside buffer"
+        );
+    }
+    if let Some(sh) = shared {
+        ensure!(
+            sh.alphas.len() == xs.len()
+                && supported(sh.gate_kind)
+                && supported(sh.up_kind)
+                && supported(sh.down_kind)
+                && sh.gate_kind.block().0 == sh.up_kind.block().0,
+            "unsupported Metal shared expert format"
+        );
+        ensure!(
+            sh.gate_kind.bytes(2048)? * 512 <= sh.gate_buf.len()
+                && sh.up_kind.bytes(2048)? * 512 <= sh.up_buf.len()
+                && sh.down_kind.bytes(512)? * 2048 <= sh.down_buf.len(),
+            "shared expert slice outside buffer"
+        );
+    }
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        let r = apple::dispatch_moe(xs, tasks, shared);
+        if r.is_err() {
+            FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        let _ = (xs, tasks, shared);
+        anyhow::bail!("no Metal device")
+    }
+}
+
+/// Fused on-GPU hyper-connection mixer: 4x RMSNorm + Q8_0 quant -> down ->
+/// silu(*0.25) + quant -> up -> weighted sigmoid combine in one command buffer.
+pub fn mixer(
+    gamma: &Buffer,
+    down_buf: &Buffer,
+    down_kind: Kind,
+    down_rows: usize,
+    up_buf: &Buffer,
+    up_kind: Kind,
+    xs: &[&[f32]],
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+    ensure!(
+        active()
+            && !xs.is_empty()
+            && xs.len() <= 8
+            && gamma.len() == 8192 * 4
+            && down_kind == Kind::Q8_0
+            && (down_rows == 256 || down_rows == 260)
+            && matches!(up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K),
+        "invalid Metal mixer dispatch"
+    );
+    for x in xs {
+        ensure!(x.len() == 8192, "mixer input must be 8192 floats");
+    }
+    ensure!(
+        down_kind.bytes(8192)? * down_rows <= down_buf.len()
+            && up_kind.bytes(256)? * 8192 <= up_buf.len(),
+        "mixer matrix outside buffer"
+    );
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        let r = apple::dispatch_mixer(gamma, down_buf, down_kind, down_rows, up_buf, up_kind, xs);
+        if r.is_err() {
+            FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        let _ = (gamma, down_buf, down_kind, down_rows, up_buf, up_kind, xs);
+        anyhow::bail!("no Metal device")
+    }
 }

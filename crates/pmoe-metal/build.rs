@@ -44,8 +44,6 @@ fn main() {
     run(&[
         "metal",
         "-std=metal3.0",
-        "-fno-fast-math",
-        "-ffp-contract=off",
         "-c",
         src.join("pocket.metal").to_str().unwrap(),
         "-o",

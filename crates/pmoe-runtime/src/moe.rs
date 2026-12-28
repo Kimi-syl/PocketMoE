@@ -2,10 +2,12 @@ use crate::{LayerMetrics, math::*};
 use anyhow::{Result, ensure};
 use pmoe_cache::{Key, Ring};
 use pmoe_format::{Archive, Tensor};
+use pmoe_quant::Kind;
 use rayon::prelude::*;
 
 pub struct Mixer {
     gamma: Vec<f32>,
+    gamma_gpu: Option<pmoe_metal::Buffer>,
     down: Matrix,
     up: Matrix,
 }
@@ -17,13 +19,60 @@ impl Mixer {
         } else {
             ("down_inject", 260)
         };
+        let gamma = vector(m, &path("norm"), 8192)?;
+        let gamma_gpu = if pmoe_metal::active() {
+            let mut buf = pmoe_metal::Buffer::new(gamma.len() * 4)?;
+            for (dst, &v) in buf.chunks_exact_mut(4).zip(&gamma) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            Some(buf)
+        } else {
+            None
+        };
         Ok(Self {
-            gamma: vector(m, &path("norm"), 8192)?,
+            gamma,
+            gamma_gpu,
             down: Matrix::load(m, &path(suffix), 8192, rows)?,
             up: Matrix::load(m, &path("up"), 256, 8192)?,
         })
     }
+    fn can_fuse_gpu(&self) -> bool {
+        pmoe_metal::active()
+            && self.gamma_gpu.is_some()
+            && self.down.shape.kind == Kind::Q8_0
+            && matches!(self.up.shape.kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+    }
     pub fn mix_batch(&self, xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        if self.can_fuse_gpu() && !xs.is_empty() {
+            let gamma = self.gamma_gpu.as_ref().unwrap();
+            let mut mixed = Vec::with_capacity(xs.len());
+            let mut injects = Vec::with_capacity(xs.len());
+            let mut ok = true;
+            for chunk in xs.chunks(8) {
+                let refs: Vec<&[f32]> = chunk.iter().map(Vec::as_slice).collect();
+                match pmoe_metal::mixer(
+                    gamma,
+                    &self.down.data,
+                    self.down.shape.kind,
+                    self.down.shape.rows(),
+                    &self.up.data,
+                    self.up.shape.kind,
+                    &refs,
+                ) {
+                    Ok((m, inj)) => {
+                        mixed.extend(m);
+                        injects.extend(inj);
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return (mixed, injects);
+            }
+        }
         if !pmoe_metal::active() || xs.len() < 2 {
             return xs.iter().map(|x| self.mix(x)).unzip();
         }
@@ -58,6 +107,20 @@ impl Mixer {
             .unzip()
     }
     pub fn mix(&self, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        if self.can_fuse_gpu() {
+            let gamma = self.gamma_gpu.as_ref().unwrap();
+            if let Ok((mut mixed, mut injects)) = pmoe_metal::mixer(
+                gamma,
+                &self.down.data,
+                self.down.shape.kind,
+                self.down.shape.rows(),
+                &self.up.data,
+                self.up.shape.kind,
+                &[x],
+            ) {
+                return (mixed.remove(0), injects.remove(0));
+            }
+        }
         let mut n = x.to_vec();
         for (s, w) in n.chunks_exact_mut(2048).zip(self.gamma.chunks_exact(2048)) {
             norm(s, w);
@@ -123,51 +186,57 @@ impl Moe {
         let hidden = swiglu(projection(g, gate, x), projection(u, up, x));
         projection(d, down, &hidden)
     }
-    fn gpu_experts(
+    fn can_fuse_shared(&self) -> bool {
+        self.shared
+            .iter()
+            .all(|m| pmoe_metal::supported(m.shape.kind))
+            && self.shared[0].shape.kind.block().0 == self.shared[1].shape.kind.block().0
+    }
+    fn shared_spec<'a>(&'a self, alphas: &'a [f32]) -> pmoe_metal::MoeSharedSpec<'a> {
+        pmoe_metal::MoeSharedSpec {
+            gate_buf: &self.shared[0].data,
+            up_buf: &self.shared[1].data,
+            down_buf: &self.shared[2].data,
+            gate_kind: self.shared[0].shape.kind,
+            up_kind: self.shared[1].shape.kind,
+            down_kind: self.shared[2].shape.kind,
+            alphas,
+        }
+    }
+    fn gpu_fused_single(
         &self,
         leases: &[pmoe_cache::Lease],
+        weights: &[f32],
         x: &[f32],
-    ) -> Result<Vec<(Vec<f32>, std::time::Duration)>> {
-        use pmoe_metal::{Job, batch};
+        shared_alpha: Option<f32>,
+    ) -> Result<(Vec<f32>, u64)> {
         let guards = leases
             .iter()
             .map(|l| l.ready())
             .collect::<Result<Vec<_>>>()?;
+        let read_us: u64 = guards.iter().map(|g| g.1.as_micros() as u64).sum();
         let [gate, up, down] = &self.weights;
-        let mut jobs = Vec::with_capacity(16);
-        for g in &guards {
-            jobs.push(Job {
-                buffer: g.buffer(),
-                offset: 0,
-                kind: gate.kind,
-                rows: gate.rows(),
-                x,
-            });
-            jobs.push(Job {
-                buffer: g.buffer(),
-                offset: gate.plane_size(),
-                kind: up.kind,
-                rows: up.rows(),
-                x,
-            });
-        }
-        let mut projected = batch(&jobs)?.into_iter();
-        let hidden: Vec<_> = (0..guards.len())
-            .map(|_| swiglu(projected.next().unwrap(), projected.next().unwrap()))
-            .collect();
-        let jobs: Vec<_> = guards
+        let up_off = gate.plane_size();
+        let down_off = up_off + up.plane_size();
+        let tasks: Vec<_> = guards
             .iter()
-            .zip(&hidden)
-            .map(|(g, h)| Job {
+            .zip(weights)
+            .map(|(g, &weight)| pmoe_metal::MoeExpertTask {
                 buffer: g.buffer(),
-                offset: gate.plane_size() + up.plane_size(),
-                kind: down.kind,
-                rows: down.rows(),
-                x: h,
+                gate_offset: 0,
+                up_offset: up_off,
+                down_offset: down_off,
+                gate_kind: gate.kind,
+                up_kind: up.kind,
+                down_kind: down.kind,
+                token: 0,
+                weight,
             })
             .collect();
-        let y = batch(&jobs)?;
-        Ok(y.into_iter().zip(guards.iter().map(|g| g.1)).collect())
+        let alphas = [shared_alpha.unwrap_or(0.0)];
+        let spec = shared_alpha.map(|_| self.shared_spec(&alphas));
+        let mut out = pmoe_metal::moe(&[x], &tasks, spec.as_ref())?;
+        Ok((out.remove(0), read_us))
     }
     pub fn forward(
         &self,
@@ -199,6 +268,37 @@ impl Moe {
                 }
             }
         }
+        let use_metal =
+            pmoe_metal::active() && self.weights.iter().all(|t| pmoe_metal::supported(t.kind));
+        if use_metal && self.weights[0].kind.block().0 == self.weights[1].kind.block().0 {
+            let alpha = sigmoid(self.shared_gate.mv(x)[0]);
+            if self.can_fuse_shared() && leases.iter().all(|l| l.is_ready()) {
+                // Fast path: all 8 experts are resident; execute routed + shared
+                // experts in one single Metal command buffer.
+                let (y, read_us) = self.gpu_fused_single(&leases, &weights, x, Some(alpha))?;
+                stats.read_us += read_us;
+                return Ok(y);
+            }
+            // Overlap shared expert compute with pending NVMe reads, then run
+            // all 8 routed experts in one fused Metal command buffer.
+            let run_shared = || {
+                let [g, u, d] = &self.shared;
+                let [gate, up] = Matrix::group([g, u], &[x]).map(|mut rows| rows.pop().unwrap());
+                let mut out = d.mv(&swiglu(gate, up));
+                out.iter_mut().for_each(|v| *v *= alpha);
+                out
+            };
+            let (routed, shared) = rayon::join(
+                || self.gpu_fused_single(&leases, &weights, x, None),
+                run_shared,
+            );
+            let (mut y, read_us) = routed?;
+            stats.read_us += read_us;
+            for (v, a) in y.iter_mut().zip(shared) {
+                *v += a;
+            }
+            return Ok(y);
+        }
         let shared = || {
             let [g, u, d] = &self.shared;
             let [gate, up] = Matrix::group([g, u], &[x]).map(|mut rows| rows.pop().unwrap());
@@ -209,11 +309,6 @@ impl Moe {
         };
         let (routed, shared) = rayon::join(
             || {
-                if pmoe_metal::active()
-                    && self.weights.iter().all(|t| pmoe_metal::supported(t.kind))
-                {
-                    return self.gpu_experts(&leases, x);
-                }
                 leases
                     .par_iter()
                     .map(|l| l.read(|bytes| self.expert(x, bytes)))
@@ -324,9 +419,148 @@ impl Moe {
             }
             weights.push(w);
         }
+        let max_pin = ring.capacity().saturating_sub(8).max(8);
+        let use_metal =
+            pmoe_metal::active() && self.weights.iter().all(|t| pmoe_metal::supported(t.kind));
+        let total_pairs: usize = unique.iter().map(|(_, u)| u.len()).sum();
+
+        // Fused GPU fast path for batches up to 8 tokens (DFlash verify + prefill chunks):
+        // executes gate+up -> SwiGLU+quant -> down -> weighted reduction in one Metal command buffer.
+        if use_metal
+            && b <= 8
+            && total_pairs <= 64
+            && unique.len() <= max_pin
+            && self.weights[0].kind.block().0 == self.weights[1].kind.block().0
+        {
+            let leases = unique
+                .iter()
+                .map(|&(eid, _)| ring.request(Key(self.id, eid)))
+                .collect::<Result<Vec<_>>>()?;
+            stats.requests += leases.len() as u64;
+            stats.cache_hits += leases.iter().filter(|l| l.hit).count();
+            stats.prefetch_hits += leases.iter().filter(|l| l.predicted).count();
+            if let Some(layer) = next {
+                let mut seen = [false; 256];
+                let mut prefetched_count = 0usize;
+                for x in xs {
+                    if prefetched_count == 16 {
+                        break;
+                    }
+                    for id in top(&layer.router.mv(x), 8) {
+                        if !seen[id] && prefetched_count < 16 {
+                            seen[id] = true;
+                            if ring.prefetch(Key(layer.id, id))? {
+                                stats.prefetched += 1;
+                                prefetched_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let alphas: Vec<f32> = xs
+                .iter()
+                .map(|x| sigmoid(self.shared_gate.mv(x)[0]))
+                .collect();
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let all_ready = leases.iter().all(|l| l.is_ready());
+            let late = if !all_ready && unique.len() >= 16 {
+                single_late(
+                    leases
+                        .iter()
+                        .zip(&unique)
+                        .map(|(l, (_, uses))| (l.is_ready(), uses.len())),
+                )
+            } else {
+                None
+            };
+            let fuse_shared = self.can_fuse_shared() && all_ready;
+            let [gate, up, down] = &self.weights;
+            let up_off = gate.plane_size();
+            let down_off = up_off + up.plane_size();
+
+            let run_gpu = || -> Result<(Vec<Vec<f32>>, u64)> {
+                let mut guards = Vec::with_capacity(unique.len());
+                let mut map = vec![None; unique.len()];
+                for (u_idx, lease) in leases.iter().enumerate() {
+                    if Some(u_idx) == late {
+                        continue;
+                    }
+                    map[u_idx] = Some(guards.len());
+                    guards.push(lease.ready()?);
+                }
+                let read_us: u64 = guards.iter().map(|g| g.1.as_micros() as u64).sum();
+                let mut tasks = Vec::with_capacity(total_pairs);
+                for (u_idx, (_, uses)) in unique.iter().enumerate() {
+                    let Some(g_idx) = map[u_idx] else { continue };
+                    for &(t, slot_pos) in uses {
+                        tasks.push(pmoe_metal::MoeExpertTask {
+                            buffer: guards[g_idx].buffer(),
+                            gate_offset: 0,
+                            up_offset: up_off,
+                            down_offset: down_off,
+                            gate_kind: gate.kind,
+                            up_kind: up.kind,
+                            down_kind: down.kind,
+                            token: t,
+                            weight: weights[t][slot_pos],
+                        });
+                    }
+                }
+                let spec = fuse_shared.then(|| self.shared_spec(&alphas));
+                let ys = pmoe_metal::moe(&refs, &tasks, spec.as_ref())?;
+                Ok((ys, read_us))
+            };
+            let run_shared = || -> Vec<Vec<f32>> {
+                let [g, u, d] = &self.shared;
+                let [gs, us] = Matrix::group([g, u], &refs);
+                let hs: Vec<Vec<f32>> = gs.into_iter().zip(us).map(|(a, b)| swiglu(a, b)).collect();
+                let h_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
+                let mut outs = d.mv_batch(&h_refs);
+                for (out, &alpha) in outs.iter_mut().zip(&alphas) {
+                    out.iter_mut().for_each(|v| *v *= alpha);
+                }
+                outs
+            };
+
+            let (mut ys, mut read_us) = if fuse_shared {
+                run_gpu()?
+            } else if let Some(u) = late {
+                let (t, slot) = unique[u].1[0];
+                let ((gpu_res, shared_res), cpu_res) = rayon::join(
+                    || rayon::join(run_gpu, run_shared),
+                    || leases[u].read(|bytes| (t, slot, self.expert(&xs[t], bytes))),
+                );
+                let (mut ys, mut read_us) = gpu_res?;
+                for (y, sh) in ys.iter_mut().zip(shared_res) {
+                    for (v, a) in y.iter_mut().zip(sh) {
+                        *v += a;
+                    }
+                }
+                let ((lt, lslot, vals), io) = cpu_res?;
+                let w = weights[lt][lslot];
+                for (v, a) in ys[lt].iter_mut().zip(vals) {
+                    *v += a * w;
+                }
+                read_us += io.as_micros() as u64;
+                (ys, read_us)
+            } else {
+                let (gpu_res, shared_res) = rayon::join(run_gpu, run_shared);
+                let (mut ys, read_us) = gpu_res?;
+                for (y, sh) in ys.iter_mut().zip(shared_res) {
+                    for (v, a) in y.iter_mut().zip(sh) {
+                        *v += a;
+                    }
+                }
+                (ys, read_us)
+            };
+            stats.read_us += read_us;
+            let _ = &mut ys;
+            let _ = &mut read_us;
+            return Ok(ys);
+        }
+
         let mut slot_outputs: Vec<[Option<Vec<f32>>; 8]> =
             (0..b).map(|_| std::array::from_fn(|_| None)).collect();
-        let max_pin = ring.capacity().saturating_sub(8).max(8);
         let mut shared_out: Option<Vec<Vec<f32>>> = None;
         let run_shared = || -> Vec<Vec<f32>> {
             let [g, u, d] = &self.shared;
@@ -341,8 +575,6 @@ impl Moe {
             }
             outs
         };
-        let use_metal =
-            pmoe_metal::active() && self.weights.iter().all(|t| pmoe_metal::supported(t.kind));
         for (chunk_idx, chunk) in unique.chunks(max_pin).enumerate() {
             let leases = chunk
                 .iter()

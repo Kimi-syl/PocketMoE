@@ -15,11 +15,78 @@ struct RawJob {
     d: *const f32,
     result: *mut f32,
 }
+#[repr(C)]
+struct RawMoeTask {
+    handle: *mut c_void,
+    gate_offset: u32,
+    up_offset: u32,
+    down_offset: u32,
+    gate_kind: u32,
+    up_kind: u32,
+    down_kind: u32,
+    gate_stride: u32,
+    up_stride: u32,
+    down_stride: u32,
+    token: u32,
+    weight: f32,
+}
+#[repr(C)]
+struct RawMoeShared {
+    gate_handle: *mut c_void,
+    up_handle: *mut c_void,
+    down_handle: *mut c_void,
+    gate_offset: u32,
+    up_offset: u32,
+    down_offset: u32,
+    gate_kind: u32,
+    up_kind: u32,
+    down_kind: u32,
+    gate_stride: u32,
+    up_stride: u32,
+    down_stride: u32,
+}
+#[repr(C)]
+struct RawMoeTokenIn {
+    routed_q: *const i8,
+    routed_d: *const f32,
+    routed_d_bytes: u32,
+    shared_q: *const i8,
+    shared_d: *const f32,
+    shared_d_bytes: u32,
+    shared_alpha: f32,
+}
 unsafe extern "C" {
     fn pm_gpu_init(grids: *const i8, len: usize) -> bool;
     fn pm_gpu_alloc(cap: usize, ptr: *mut *mut u8) -> *mut c_void;
     fn pm_gpu_free(handle: *mut c_void);
     fn pm_gpu_batch(jobs: *const RawJob, count: usize, time: *mut u64) -> bool;
+    fn pm_gpu_moe(
+        in_cols: u32,
+        hidden_rows: u32,
+        out_rows: u32,
+        tokens_in: *const RawMoeTokenIn,
+        token_count: usize,
+        tasks: *const RawMoeTask,
+        task_count: usize,
+        shared: *const RawMoeShared,
+        out: *mut f32,
+        time: *mut u64,
+    ) -> bool;
+    fn pm_gpu_mixer(
+        gamma_handle: *mut c_void,
+        down_handle: *mut c_void,
+        down_kind: u32,
+        down_rows: u32,
+        down_stride: u32,
+        up_handle: *mut c_void,
+        up_kind: u32,
+        up_stride: u32,
+        x_in: *const f32,
+        token_count: usize,
+        mixed_out: *mut f32,
+        inject_out: *mut f32,
+        time: *mut u64,
+    ) -> bool;
 }
 static READY: OnceLock<bool> = OnceLock::new();
 pub fn activate() -> Result<()> {
@@ -73,6 +140,12 @@ impl Drop for Shared {
         unsafe { pm_gpu_free(self.handle.as_ptr()) }
     }
 }
+fn shared_handle(buf: &Buffer) -> Result<*mut c_void> {
+    let Allocation::Shared(shared) = &buf.inner else {
+        anyhow::bail!("buffer created before Metal activation")
+    };
+    Ok(shared.handle.as_ptr())
+}
 pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     // A token fans out to eight experts and both gate/up projections.
     // Only reuse identical live slices with the same quantization kind.
@@ -99,12 +172,9 @@ pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
         .zip(indices)
         .zip(&mut result)
         .map(|((j, a), r)| -> Result<_> {
-            let Allocation::Shared(buf) = &j.buffer.inner else {
-                anyhow::bail!("matrix created before Metal activation")
-            };
             let (q, d) = inputs[a].quantized();
             Ok(RawJob {
-                handle: buf.handle.as_ptr(),
+                handle: shared_handle(j.buffer)?,
                 offset: j.offset.try_into()?,
                 kind: j.kind as u32,
                 rows: j.rows.try_into()?,
@@ -125,4 +195,165 @@ pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     );
     GPU_NS.fetch_add(ns, Ordering::Relaxed);
     Ok(result)
+}
+
+pub(super) fn dispatch_moe(
+    xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+) -> Result<Vec<Vec<f32>>> {
+    let routed_kind = tasks[0].gate_kind;
+    let routed_inputs: Vec<_> = xs.iter().map(|x| Input::new(routed_kind, x)).collect();
+    let same_shared = shared.is_some_and(|s| s.gate_kind.block().0 == routed_kind.block().0);
+    let shared_inputs: Vec<_> = match shared {
+        Some(s) if !same_shared => xs.iter().map(|x| Input::new(s.gate_kind, x)).collect(),
+        _ => vec![],
+    };
+    let raw_tokens: Vec<_> = (0..xs.len())
+        .map(|t| {
+            let (rq, rd) = routed_inputs[t].quantized();
+            let (sq, sd, alpha) = if let Some(s) = shared {
+                let (q, d) = if same_shared {
+                    (rq, rd)
+                } else {
+                    shared_inputs[t].quantized()
+                };
+                (q.as_ptr(), d.as_ptr(), s.alphas[t])
+            } else {
+                (std::ptr::null(), std::ptr::null(), 0.0)
+            };
+            let sd_bytes = if let Some(s) = shared {
+                if same_shared {
+                    std::mem::size_of_val(rd)
+                } else {
+                    std::mem::size_of_val(shared_inputs[t].quantized().1)
+                }
+            } else {
+                0
+            };
+            RawMoeTokenIn {
+                routed_q: rq.as_ptr(),
+                routed_d: rd.as_ptr(),
+                routed_d_bytes: std::mem::size_of_val(rd) as u32,
+                shared_q: sq,
+                shared_d: sd,
+                shared_d_bytes: sd_bytes as u32,
+                shared_alpha: alpha,
+            }
+        })
+        .collect();
+    let raw_tasks: Vec<_> = tasks
+        .iter()
+        .map(|t| -> Result<_> {
+            Ok(RawMoeTask {
+                handle: shared_handle(t.buffer)?,
+                gate_offset: t.gate_offset.try_into()?,
+                up_offset: t.up_offset.try_into()?,
+                down_offset: t.down_offset.try_into()?,
+                gate_kind: t.gate_kind as u32,
+                up_kind: t.up_kind as u32,
+                down_kind: t.down_kind as u32,
+                gate_stride: t.gate_kind.bytes(2048)?.try_into()?,
+                up_stride: t.up_kind.bytes(2048)?.try_into()?,
+                down_stride: t.down_kind.bytes(512)?.try_into()?,
+                token: t.token.try_into()?,
+                weight: t.weight,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let raw_shared = match shared {
+        Some(s) => Some(RawMoeShared {
+            gate_handle: shared_handle(s.gate_buf)?,
+            up_handle: shared_handle(s.up_buf)?,
+            down_handle: shared_handle(s.down_buf)?,
+            gate_offset: 0,
+            up_offset: 0,
+            down_offset: 0,
+            gate_kind: s.gate_kind as u32,
+            up_kind: s.up_kind as u32,
+            down_kind: s.down_kind as u32,
+            gate_stride: s.gate_kind.bytes(2048)?.try_into()?,
+            up_stride: s.up_kind.bytes(2048)?.try_into()?,
+            down_stride: s.down_kind.bytes(512)?.try_into()?,
+        }),
+        None => None,
+    };
+    let mut flat = vec![0f32; xs.len() * 2048];
+    let mut ns = 0u64;
+    ensure!(
+        unsafe {
+            pm_gpu_moe(
+                2048,
+                512,
+                2048,
+                raw_tokens.as_ptr(),
+                raw_tokens.len(),
+                raw_tasks.as_ptr(),
+                raw_tasks.len(),
+                raw_shared
+                    .as_ref()
+                    .map_or(std::ptr::null(), |s| s as *const _),
+                flat.as_mut_ptr(),
+                &mut ns,
+            )
+        },
+        "Metal fused MoE command failed"
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    Ok(flat.chunks_exact(2048).map(|c| c.to_vec()).collect())
+}
+
+pub(super) fn dispatch_mixer(
+    gamma: &Buffer,
+    down_buf: &Buffer,
+    down_kind: Kind,
+    down_rows: usize,
+    up_buf: &Buffer,
+    up_kind: Kind,
+    xs: &[&[f32]],
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+    let mut x_flat = Vec::with_capacity(xs.len() * 8192);
+    for x in xs {
+        x_flat.extend_from_slice(x);
+    }
+    let has_inject = down_rows == 260;
+    let mut mixed_flat = vec![0f32; xs.len() * 2048];
+    let mut inject_flat = if has_inject {
+        vec![0f32; xs.len() * 4]
+    } else {
+        vec![]
+    };
+    let mut ns = 0u64;
+    ensure!(
+        unsafe {
+            pm_gpu_mixer(
+                shared_handle(gamma)?,
+                shared_handle(down_buf)?,
+                down_kind as u32,
+                down_rows as u32,
+                down_kind.bytes(8192)?.try_into()?,
+                shared_handle(up_buf)?,
+                up_kind as u32,
+                up_kind.bytes(256)?.try_into()?,
+                x_flat.as_ptr(),
+                xs.len(),
+                mixed_flat.as_mut_ptr(),
+                if has_inject {
+                    inject_flat.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                &mut ns,
+            )
+        },
+        "Metal fused mixer command failed"
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    let mixed = mixed_flat.chunks_exact(2048).map(|c| c.to_vec()).collect();
+    let inject = if has_inject {
+        inject_flat.chunks_exact(4).map(|c| c.to_vec()).collect()
+    } else {
+        vec![vec![]; xs.len()]
+    };
+    Ok((mixed, inject))
 }

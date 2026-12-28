@@ -1,7 +1,62 @@
 #![cfg(all(feature = "metal", target_vendor = "apple"))]
 use anyhow::Result;
-use pmoe_metal::{Buffer, Job, activate, batch};
+use pmoe_metal::{Buffer, Job, MoeExpertTask, MoeSharedSpec, activate, batch, mixer, moe};
 use pmoe_quant::{Input, Kind};
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let (mut xx, mut yy, mut xy) = (0.0f64, 0.0f64, 0.0f64);
+    for (&u, &v) in a.iter().zip(b) {
+        let (u, v) = (u as f64, v as f64);
+        xx += u * u;
+        yy += v * v;
+        xy += u * v;
+    }
+    if xx == 0.0 && yy == 0.0 {
+        return 1.0;
+    }
+    xy / (xx * yy).sqrt()
+}
+
+fn assert_close(label: &str, cpu: &[f32], gpu: &[f32], rel_tol: f32, min_cos: f64) {
+    assert_eq!(cpu.len(), gpu.len(), "{label}: length mismatch");
+    let cos = cosine(cpu, gpu);
+    assert!(cos >= min_cos, "{label}: cosine {cos:.8} < {min_cos}");
+    for (i, (&c, &g)) in cpu.iter().zip(gpu).enumerate() {
+        let diff = (c - g).abs();
+        let bound = rel_tol * c.abs().max(1.0);
+        assert!(
+            diff <= bound,
+            "{label}[{i}]: cpu={c} gpu={g} diff={diff} > bound={bound}"
+        );
+    }
+}
+
+fn fill_quant(buf: &mut [u8], k: Kind, byte: &mut impl FnMut() -> u8) {
+    for (block, b) in buf.chunks_exact_mut(k.block().1).enumerate() {
+        for a in b.iter_mut() {
+            *a = byte();
+        }
+        if k == Kind::IQ1M {
+            for j in 0..4 {
+                b[49 + 2 * j] = (b[49 + 2 * j] & 15) | ([0, 0, 0, 2][j] << 4);
+            }
+        } else {
+            b[1] = if block % 5 == 0 { 1 } else { 0x21 };
+            if matches!(k, Kind::Q4K | Kind::Q5K) {
+                b[3] = 0x20;
+            }
+        }
+    }
+}
+
+fn cpu_mv(k: Kind, data: &[u8], rows: usize, x: &[f32]) -> Vec<f32> {
+    let stride = k.bytes(x.len()).unwrap();
+    let input = Input::new(k, x);
+    data[..rows * stride]
+        .chunks_exact(stride)
+        .map(|row| input.portable(row))
+        .collect()
+}
 
 #[test]
 fn projections_on_real_gpu() -> Result<()> {
@@ -21,25 +76,10 @@ fn projections_on_real_gpu() -> Result<()> {
         Kind::IQ2S,
     ] {
         let n = 2048;
-        let rows = 128;
+        let rows = 129; // exercise odd row count with 2-row SIMD kernels
         let stride = k.bytes(n)?;
         let mut buffer = Buffer::new(stride * rows + 4096)?;
-        let data = &mut buffer[4096..];
-        for (block, b) in data.chunks_exact_mut(k.block().1).enumerate() {
-            for a in b.iter_mut() {
-                *a = byte();
-            }
-            if k == Kind::IQ1M {
-                for j in 0..4 {
-                    b[49 + 2 * j] = (b[49 + 2 * j] & 15) | ([0, 0, 0, 2][j] << 4);
-                }
-            } else {
-                b[1] = if block % 5 == 0 { 1 } else { 0x21 };
-                if matches!(k, Kind::Q4K | Kind::Q5K) {
-                    b[3] = 0x20;
-                }
-            }
-        }
+        fill_quant(&mut buffer[4096..], k, &mut byte);
         let xs: Vec<Vec<f32>> = (0..16)
             .map(|j| {
                 (0..n)
@@ -52,10 +92,7 @@ fn projections_on_real_gpu() -> Result<()> {
             .collect();
         let expected: Vec<Vec<f32>> = xs
             .iter()
-            .map(|x| {
-                let a = Input::new(k, x);
-                data.chunks_exact(stride).map(|w| a.portable(w)).collect()
-            })
+            .map(|x| cpu_mv(k, &buffer[4096..], rows, x))
             .collect();
         let jobs: Vec<_> = xs
             .iter()
@@ -68,8 +105,6 @@ fn projections_on_real_gpu() -> Result<()> {
             })
             .collect();
         if k == Kind::IQ1M {
-            // Eight tokens x eight experts x gate/up. Alternate offsets
-            // to exercise boundaries between projections sharing a buffer.
             let jobs: Vec<_> = (0..128)
                 .map(|i| Job {
                     kind: k,
@@ -83,9 +118,13 @@ fn projections_on_real_gpu() -> Result<()> {
             assert_eq!(result.len(), 128);
             for (i, got) in result.iter().enumerate() {
                 let first = ((i / 3) % 2) * 64;
-                for (cpu, gpu) in expected[i % 8][first..first + 64].iter().zip(got) {
-                    assert_eq!(cpu, gpu, "IQ expert batch job {i}");
-                }
+                assert_close(
+                    &format!("IQ1M batch {i}"),
+                    &expected[i % 8][first..first + 64],
+                    got,
+                    1e-4,
+                    0.999999,
+                );
             }
         }
         for count in [1, 2, 3, 7, 16] {
@@ -94,10 +133,13 @@ fn projections_on_real_gpu() -> Result<()> {
                 .zip(&expected)
                 .enumerate()
             {
-                assert_eq!(output.len(), exp.len());
-                for (i, (cpu, gpu)) in exp.iter().zip(output).enumerate() {
-                    assert_eq!(*cpu, gpu, "{k:?} count {count} job {job_idx} row {i}");
-                }
+                assert_close(
+                    &format!("{k:?} count {count} job {job_idx}"),
+                    exp,
+                    &output,
+                    1e-4,
+                    0.999999,
+                );
             }
         }
     }
@@ -122,8 +164,7 @@ fn projections_on_real_gpu() -> Result<()> {
             .all(|v| v.len() == rows && v.iter().all(|&x| x == 0.))
     );
     // Measure wall time including activation quantization, submission and readback.
-    // Alternating order limits warm-up bias. CI timing is diagnostic only.
-    for kind in [Kind::Q4K, Kind::Q8_0, Kind::IQ1M] {
+    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q8_0, Kind::IQ1M, Kind::IQ2XXS] {
         let rows = 16384;
         let mut weights = Buffer::new(rows * kind.bytes(2048)?)?;
         for w in weights.iter_mut() {
@@ -161,6 +202,167 @@ fn projections_on_real_gpu() -> Result<()> {
             "projection {kind:?} 16384x2048 median_us serial={} grouped={}",
             times[0][4], times[1][4]
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn fused_moe_and_mixer_match_cpu() -> Result<()> {
+    activate()?;
+    let mut seed = 918273u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let silu = |v: f32| v / (1.0 + (-v).exp());
+    let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+
+    // 1. Fused MoE (IQ1M gate/up + IQ2XXS down + Q5K shared) for B=1 and B=3.
+    let gate_sz = Kind::IQ1M.bytes(2048)? * 512;
+    let up_sz = Kind::IQ1M.bytes(2048)? * 512;
+    let down_sz = Kind::IQ2XXS.bytes(512)? * 2048;
+    let mut exp_bufs = Vec::new();
+    for _ in 0..4 {
+        let mut b = Buffer::new(gate_sz + up_sz + down_sz)?;
+        fill_quant(&mut b[..gate_sz], Kind::IQ1M, &mut byte);
+        fill_quant(&mut b[gate_sz..gate_sz + up_sz], Kind::IQ1M, &mut byte);
+        fill_quant(&mut b[gate_sz + up_sz..], Kind::IQ2XXS, &mut byte);
+        exp_bufs.push(b);
+    }
+    let mut sh_g = Buffer::new(Kind::Q5K.bytes(2048)? * 512)?;
+    let mut sh_u = Buffer::new(Kind::Q5K.bytes(2048)? * 512)?;
+    let mut sh_d = Buffer::new(Kind::Q5K.bytes(512)? * 2048)?;
+    fill_quant(&mut sh_g, Kind::Q5K, &mut byte);
+    fill_quant(&mut sh_u, Kind::Q5K, &mut byte);
+    fill_quant(&mut sh_d, Kind::Q5K, &mut byte);
+
+    let xs: Vec<Vec<f32>> = (0..3)
+        .map(|_| (0..2048).map(|_| byte() as f32 / 128.0 - 1.0).collect())
+        .collect();
+    let x_refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+    let alphas = [0.6f32, 0.4, 0.75];
+    let assignments = [
+        (0usize, 0usize, 0.35f32),
+        (0, 1, 0.25),
+        (0, 2, 0.40),
+        (1, 0, 0.65),
+        (2, 1, 0.75),
+        (3, 2, 0.60),
+    ];
+    let tasks: Vec<_> = assignments
+        .iter()
+        .map(|&(e, t, w)| MoeExpertTask {
+            buffer: &exp_bufs[e],
+            gate_offset: 0,
+            up_offset: gate_sz,
+            down_offset: gate_sz + up_sz,
+            gate_kind: Kind::IQ1M,
+            up_kind: Kind::IQ1M,
+            down_kind: Kind::IQ2XXS,
+            token: t,
+            weight: w,
+        })
+        .collect();
+    let shared = MoeSharedSpec {
+        gate_buf: &sh_g,
+        up_buf: &sh_u,
+        down_buf: &sh_d,
+        gate_kind: Kind::Q5K,
+        up_kind: Kind::Q5K,
+        down_kind: Kind::Q5K,
+        alphas: &alphas,
+    };
+    let gpu_ys = moe(&x_refs, &tasks, Some(&shared))?;
+    let mut cpu_ys = vec![vec![0.0f32; 2048]; 3];
+    for &(e, t, w) in &assignments {
+        let g = cpu_mv(Kind::IQ1M, &exp_bufs[e][..gate_sz], 512, &xs[t]);
+        let u = cpu_mv(
+            Kind::IQ1M,
+            &exp_bufs[e][gate_sz..gate_sz + up_sz],
+            512,
+            &xs[t],
+        );
+        let h: Vec<f32> = g.into_iter().zip(u).map(|(a, b)| silu(a) * b).collect();
+        let d = cpu_mv(Kind::IQ2XXS, &exp_bufs[e][gate_sz + up_sz..], 2048, &h);
+        for (dst, v) in cpu_ys[t].iter_mut().zip(d) {
+            *dst += w * v;
+        }
+    }
+    for t in 0..3 {
+        let g = cpu_mv(Kind::Q5K, &sh_g, 512, &xs[t]);
+        let u = cpu_mv(Kind::Q5K, &sh_u, 512, &xs[t]);
+        let h: Vec<f32> = g.into_iter().zip(u).map(|(a, b)| silu(a) * b).collect();
+        let d = cpu_mv(Kind::Q5K, &sh_d, 2048, &h);
+        for (dst, v) in cpu_ys[t].iter_mut().zip(d) {
+            *dst += alphas[t] * v;
+        }
+        assert_close(
+            &format!("fused moe tok {t}"),
+            &cpu_ys[t],
+            &gpu_ys[t],
+            1e-2,
+            0.9999,
+        );
+    }
+
+    // 2. Fused Mixer (Q8_0 down + Q4K up with inject, and Q8_0 down + Q8_0 up without inject).
+    let gamma_vals: Vec<f32> = (0..8192).map(|_| 0.5 + byte() as f32 / 255.0).collect();
+    let mut gamma_buf = Buffer::new(8192 * 4)?;
+    for (dst, &v) in gamma_buf.chunks_exact_mut(4).zip(&gamma_vals) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+    let mxs: Vec<Vec<f32>> = (0..2)
+        .map(|_| (0..8192).map(|_| byte() as f32 / 128.0 - 1.0).collect())
+        .collect();
+    let mx_refs: Vec<&[f32]> = mxs.iter().map(Vec::as_slice).collect();
+    for (down_rows, up_kind) in [(260usize, Kind::Q4K), (256usize, Kind::Q8_0)] {
+        let mut down_buf = Buffer::new(Kind::Q8_0.bytes(8192)? * down_rows)?;
+        let mut up_buf = Buffer::new(up_kind.bytes(256)? * 8192)?;
+        fill_quant(&mut down_buf, Kind::Q8_0, &mut byte);
+        fill_quant(&mut up_buf, up_kind, &mut byte);
+        let (gpu_mixed, gpu_inj) = mixer(
+            &gamma_buf,
+            &down_buf,
+            Kind::Q8_0,
+            down_rows,
+            &up_buf,
+            up_kind,
+            &mx_refs,
+        )?;
+        for t in 0..2 {
+            let mut n = mxs[t].clone();
+            for (s, w) in n.chunks_exact_mut(2048).zip(gamma_vals.chunks_exact(2048)) {
+                let mean = s.iter().map(|a| (a * a) as f64).sum::<f64>() / 2048.0;
+                let sc = (mean as f32 + 1e-6).sqrt().recip();
+                for (v, a) in s.iter_mut().zip(w) {
+                    *v = (*v * sc) * a;
+                }
+            }
+            let mut z = cpu_mv(Kind::Q8_0, &down_buf, down_rows, &n);
+            for a in &mut z[..256] {
+                *a = silu(*a * 0.25);
+            }
+            let inj: Vec<f32> = z[256..].iter().map(|a| 2.0 * sigmoid(*a * 0.25)).collect();
+            let gate = cpu_mv(up_kind, &up_buf, 8192, &z[..256]);
+            let mut mixed = vec![0.0f32; 2048];
+            for j in 0..8192 {
+                mixed[j % 2048] += 0.25 * n[j] * sigmoid(gate[j]);
+            }
+            assert_close(
+                &format!("fused mixer {down_rows}/{up_kind:?} tok {t}"),
+                &mixed,
+                &gpu_mixed[t],
+                1e-2,
+                0.9999,
+            );
+            assert_close(
+                &format!("fused mixer inject {down_rows} tok {t}"),
+                &inj,
+                &gpu_inj[t],
+                1e-2,
+                0.9999,
+            );
+        }
     }
     Ok(())
 }

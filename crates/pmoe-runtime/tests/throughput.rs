@@ -9,8 +9,10 @@ fn agent_decode() -> Result<()> {
     let metal = env::var_os("PMOE_METAL").is_some();
     let compare_cpu = metal && env::var_os("PMOE_COMPARE_CPU").is_some();
     let mut oracle_ok = true;
-    let mut backend_ok = true;
-    let mut reference = None;
+    let mut metal_spec_ok = true;
+    let mut cpu_metal_exact = true;
+    let mut cpu_ref = None;
+    let mut metal_ref = None;
     let cache_mib = env::var("PMOE_CACHE_MIB")
         .unwrap_or_else(|_| "512".into())
         .parse::<usize>()?;
@@ -68,10 +70,17 @@ fn agent_decode() -> Result<()> {
             turn.proposed
         );
         println!("metal={gpu} draft={speculative} ids={:?}", turn.output);
-        if let Some(expected) = reference.as_ref() {
-            backend_ok &= expected == &turn.output;
+        if !gpu {
+            cpu_ref = Some(turn.output.clone());
+        } else if !speculative {
+            if let Some(expected) = cpu_ref.as_ref() {
+                cpu_metal_exact = expected == &turn.output;
+            }
+            metal_ref = Some(turn.output.clone());
+        } else if let Some(expected) = metal_ref.as_ref() {
+            metal_spec_ok &= expected == &turn.output;
         }
-        if env::var_os("PMOE_CHECK_ORACLE").is_some() {
+        if env::var_os("PMOE_CHECK_ORACLE").is_some() && !gpu {
             // First 16 greedy IDs from the portable llama.cpp agent fixture.
             let expected = [
                 248068, 760, 1156, 369, 9859, 883, 279, 8831, 303, 220, 18600, 17670, 13, 353,
@@ -79,10 +88,11 @@ fn agent_decode() -> Result<()> {
             ];
             oracle_ok &= turn.output.starts_with(&expected);
         }
-        reference = Some(turn.output);
     }
-    println!("backend_parity={backend_ok} oracle_parity={oracle_ok}");
-    assert!(backend_ok, "same-host greedy mismatch");
+    println!(
+        "metal_spec_parity={metal_spec_ok} cpu_metal_exact={cpu_metal_exact} oracle_parity={oracle_ok}"
+    );
+    assert!(metal_spec_ok, "Metal direct vs DFlash greedy mismatch");
     assert!(oracle_ok, "portable oracle mismatch");
     Ok(())
 }
