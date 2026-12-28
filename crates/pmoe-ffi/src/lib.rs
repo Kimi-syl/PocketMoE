@@ -293,3 +293,26 @@ pub unsafe extern "C" fn pmoe_pack(first: *const c_char, dest: *const c_char) ->
         Ok(0)
     })
 }
+/// # Safety
+/// Both paths must be NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_compare(first: *const c_char, packed: *const c_char) -> i32 {
+    boundary(-1, || {
+        pmoe_format::compare(unsafe { path(first)? }, unsafe { path(packed)? })?;
+        Ok(0)
+    })
+}
+/// # Safety
+/// Both paths must be NUL-terminated UTF-8 strings. `bits` must be 1, 2 or 3.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_compact_ple(
+    second: *const c_char,
+    dest: *const c_char,
+    bits: u32,
+) -> i32 {
+    boundary(-1, || {
+        let bits = u8::try_from(bits).context("invalid PLE bit width")?;
+        pmoe_format::ple::convert(unsafe { path(second)? }, unsafe { path(dest)? }, bits)?;
+        Ok(0)
+    })
+}

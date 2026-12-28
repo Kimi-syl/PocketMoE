@@ -43,6 +43,8 @@ int32_t pmoe_checkpoint(const PmoeHandle *handle);
 int32_t pmoe_restore(const PmoeHandle *handle);
 int32_t pmoe_reset(const PmoeHandle *handle);
 int32_t pmoe_pack(const char *first,const char *destination);
+int32_t pmoe_compare(const char *first,const char *packed);
+int32_t pmoe_compact_ple(const char *second,const char *destination,uint32_t bits);
 #ifdef __cplusplus
 }
 #endif
