@@ -6,15 +6,22 @@ use std::env;
 #[test]
 #[ignore = "requires the two Qwen4 shards and DFlash2"]
 fn agent_decode() -> Result<()> {
-    if env::var_os("PMOE_METAL").is_some() {
-        pmoe_runtime::enable_metal()?;
-    }
+    let metal = env::var_os("PMOE_METAL").is_some();
+    let compare_cpu = metal && env::var_os("PMOE_COMPARE_CPU").is_some();
+    let mut oracle_ok = true;
+    let mut backend_ok = true;
     let mut reference = None;
     let cache_mib = env::var("PMOE_CACHE_MIB")
         .unwrap_or_else(|_| "512".into())
         .parse::<usize>()?;
     anyhow::ensure!((64..=8192).contains(&cache_mib), "invalid expert cache");
-    for speculative in [false, true] {
+    for (gpu, speculative) in [(false, false), (metal, false), (metal, true)]
+        .into_iter()
+        .skip(usize::from(!compare_cpu))
+    {
+        if gpu {
+            pmoe_runtime::enable_metal()?;
+        }
         let mut model = Model::open(
             env::var("PMOE_PACKED")?,
             env::var("PMOE_PLE")?,
@@ -60,8 +67,9 @@ fn agent_decode() -> Result<()> {
             turn.accepted,
             turn.proposed
         );
+        println!("metal={gpu} draft={speculative} ids={:?}", turn.output);
         if let Some(expected) = reference.as_ref() {
-            assert_eq!(expected, &turn.output);
+            backend_ok &= expected == &turn.output;
         }
         if env::var_os("PMOE_CHECK_ORACLE").is_some() {
             // First 16 greedy IDs from the portable llama.cpp agent fixture.
@@ -69,13 +77,12 @@ fn agent_decode() -> Result<()> {
                 248068, 760, 1156, 369, 9859, 883, 279, 8831, 303, 220, 18600, 17670, 13, 353,
                 1459, 914,
             ];
-            assert!(
-                turn.output.starts_with(&expected),
-                "oracle mismatch: {:?}",
-                turn.output
-            );
+            oracle_ok &= turn.output.starts_with(&expected);
         }
         reference = Some(turn.output);
     }
+    println!("backend_parity={backend_ok} oracle_parity={oracle_ok}");
+    assert!(backend_ok, "same-host greedy mismatch");
+    assert!(oracle_ok, "portable oracle mismatch");
     Ok(())
 }
