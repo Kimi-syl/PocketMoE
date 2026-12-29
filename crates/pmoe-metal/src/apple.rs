@@ -55,6 +55,22 @@ struct RawMoeTokenIn {
     shared_d_bytes: u32,
     shared_alpha: f32,
 }
+#[repr(C)]
+struct RawProjection {
+    handle: *mut c_void,
+    kind: u32,
+    rows: u32,
+    stride: u32,
+    result: *mut f32,
+}
+#[repr(C)]
+struct RawBlend {
+    handle: *mut c_void,
+    kind: u32,
+    stride: u32,
+    inputs: *const f32,
+    inject: *const f32,
+}
 unsafe extern "C" {
     fn pm_gpu_error() -> *const std::ffi::c_char;
     fn pm_gpu_init(grids: *const i8, len: usize) -> bool;
@@ -82,16 +98,13 @@ unsafe extern "C" {
         up_handle: *mut c_void,
         up_kind: u32,
         up_stride: u32,
-        r0_handle: *mut c_void,
-        r0_rows: u32,
-        r1_handle: *mut c_void,
-        r1_rows: u32,
-        x_in: *const f32,
+        blend: *const RawBlend,
+        projections: *const RawProjection,
+        count: usize,
+        x_in: *mut f32,
         token_count: usize,
         mixed_out: *mut f32,
         inject_out: *mut f32,
-        r0_out: *mut f32,
-        r1_out: *mut f32,
         time: *mut u64,
     ) -> bool;
 }
@@ -328,79 +341,69 @@ pub(super) fn dispatch_moe(
     Ok(flat.chunks_exact(2048).map(|c| c.to_vec()).collect())
 }
 
-pub(super) fn dispatch_mixer_route(
-    gamma: &Buffer,
-    down_buf: &Buffer,
-    down_kind: Kind,
-    down_rows: usize,
-    up_buf: &Buffer,
-    up_kind: Kind,
-    r0: Option<(&Buffer, usize)>,
-    r1: Option<(&Buffer, usize)>,
+pub(super) fn dispatch_mixer(
+    mix: &Mixer<'_>,
     xs: &[&[f32]],
-) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>)> {
-    let mut x_flat = Vec::with_capacity(xs.len() * 8192);
-    for x in xs {
-        x_flat.extend_from_slice(x);
-    }
-    let has_inject = down_rows == 260;
-    let mut mixed_flat = vec![0f32; xs.len() * 2048];
-    let mut inject_flat = if has_inject {
-        vec![0f32; xs.len() * 4]
+    blend: Option<&Blend<'_>>,
+    projections: &[Projection<'_>],
+) -> Result<MixResult> {
+    let n = xs.len();
+    let flatten = |rows: &[&[f32]]| rows.concat();
+    let mut input = flatten(xs);
+    let mut mixed = vec![0f32; n * 2048];
+    let mut inject = vec![0f32; if mix.down_rows == 260 { n * 4 } else { 0 }];
+    let mut outputs: Vec<_> = projections.iter().map(|p| vec![0f32; n * p.rows]).collect();
+    let raw: Vec<_> = projections
+        .iter()
+        .zip(&mut outputs)
+        .map(|(p, v)| -> Result<_> {
+            Ok(RawProjection {
+                handle: shared_handle(p.buffer)?,
+                kind: p.kind as u32,
+                rows: p.rows.try_into()?,
+                stride: p.kind.bytes(2048)?.try_into()?,
+                result: v.as_mut_ptr(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let (values, gates);
+    let source = if let Some(b) = blend {
+        values = flatten(b.inputs);
+        gates = flatten(b.inject);
+        Some(RawBlend {
+            handle: shared_handle(b.weight)?,
+            kind: b.kind as u32,
+            stride: b.kind.bytes(4096)?.try_into()?,
+            inputs: values.as_ptr(),
+            inject: gates.as_ptr(),
+        })
     } else {
-        vec![]
+        None
     };
-    let (r0_handle, r0_rows) = match r0 {
-        Some((b, rows)) => (shared_handle(b)?, rows),
-        None => (std::ptr::null_mut(), 0),
-    };
-    let (r1_handle, r1_rows) = match r1 {
-        Some((b, rows)) => (shared_handle(b)?, rows),
-        None => (std::ptr::null_mut(), 0),
-    };
-    let mut r0_flat = if r0_rows > 0 {
-        vec![0f32; xs.len() * r0_rows]
-    } else {
-        vec![]
-    };
-    let mut r1_flat = if r1_rows > 0 {
-        vec![0f32; xs.len() * r1_rows]
-    } else {
-        vec![]
-    };
-    let mut ns = 0u64;
+    let mut ns = 0;
+    // SAFETY: all shapes, slices and scratch sizes were checked in project().
+    // The call completes before any of the backing allocations can be dropped.
     ensure!(
         unsafe {
             pm_gpu_mixer(
-                shared_handle(gamma)?,
-                shared_handle(down_buf)?,
-                down_kind as u32,
-                down_rows as u32,
-                down_kind.bytes(8192)?.try_into()?,
-                shared_handle(up_buf)?,
-                up_kind as u32,
-                up_kind.bytes(256)?.try_into()?,
-                r0_handle,
-                r0_rows as u32,
-                r1_handle,
-                r1_rows as u32,
-                x_flat.as_ptr(),
-                xs.len(),
-                mixed_flat.as_mut_ptr(),
-                if has_inject {
-                    inject_flat.as_mut_ptr()
-                } else {
+                shared_handle(mix.gamma)?,
+                shared_handle(mix.down_buf)?,
+                mix.down_kind as u32,
+                mix.down_rows as u32,
+                mix.down_kind.bytes(8192)?.try_into()?,
+                shared_handle(mix.up_buf)?,
+                mix.up_kind as u32,
+                mix.up_kind.bytes(256)?.try_into()?,
+                source.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                raw.as_ptr(),
+                raw.len(),
+                input.as_mut_ptr(),
+                n,
+                mixed.as_mut_ptr(),
+                if inject.is_empty() {
                     std::ptr::null_mut()
-                },
-                if r0_rows > 0 {
-                    r0_flat.as_mut_ptr()
                 } else {
-                    std::ptr::null_mut()
-                },
-                if r1_rows > 0 {
-                    r1_flat.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
+                    inject.as_mut_ptr()
                 },
                 &mut ns,
             )
@@ -409,21 +412,27 @@ pub(super) fn dispatch_mixer_route(
         command_error()
     );
     GPU_NS.fetch_add(ns, Ordering::Relaxed);
-    let mixed = mixed_flat.chunks_exact(2048).map(|c| c.to_vec()).collect();
-    let inject = if has_inject {
-        inject_flat.chunks_exact(4).map(|c| c.to_vec()).collect()
-    } else {
-        vec![vec![]; xs.len()]
+    let split = |mut flat: Vec<f32>, cols: usize| -> Vec<Vec<f32>> {
+        if n == 1 {
+            return vec![flat];
+        }
+        let last = flat.split_off((n - 1) * cols);
+        let mut rows: Vec<_> = flat.chunks_exact(cols).map(<[f32]>::to_vec).collect();
+        rows.push(last);
+        rows
     };
-    let r0_out = if r0_rows > 0 {
-        r0_flat.chunks_exact(r0_rows).map(|c| c.to_vec()).collect()
-    } else {
-        vec![]
-    };
-    let r1_out = if r1_rows > 0 {
-        r1_flat.chunks_exact(r1_rows).map(|c| c.to_vec()).collect()
-    } else {
-        vec![]
-    };
-    Ok((mixed, inject, r0_out, r1_out))
+    Ok(MixResult {
+        mixed: split(mixed, 2048),
+        inject: if inject.is_empty() {
+            vec![vec![]; n]
+        } else {
+            split(inject, 4)
+        },
+        projected: outputs
+            .into_iter()
+            .zip(projections)
+            .map(|(v, p)| split(v, p.rows))
+            .collect(),
+        residual: blend.map(|_| split(input, 8192)),
+    })
 }

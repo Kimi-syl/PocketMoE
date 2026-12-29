@@ -489,3 +489,171 @@ fn full_moe_scratch_and_mixed_quantization() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn chained_attention_matches_separate_commands() -> Result<()> {
+    use pmoe_metal::{Blend, Mixer, Projection};
+    activate()?;
+    let mut seed = 72736u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let mut matrix = |k: Kind, cols, rows| -> Result<Buffer> {
+        let mut b = Buffer::new(k.bytes(cols)? * rows)?;
+        fill_quant(&mut b, k, &mut byte);
+        Ok(b)
+    };
+    let gamma = matrix(Kind::F32, 8192, 1)?;
+    let down = matrix(Kind::Q8_0, 8192, 260)?;
+    let up = matrix(Kind::Q4K, 256, 8192)?;
+    let qkv = matrix(Kind::Q4K, 2048, 12288)?;
+    let ba = matrix(Kind::Q8_0, 2048, 64)?;
+    let attn = matrix(Kind::Q5K, 4096, 2048)?;
+    let router = matrix(Kind::F32, 2048, 256)?;
+    let index = matrix(Kind::BF16, 2048, 128)?;
+    let value = matrix(Kind::Q5K, 2048, 512)?;
+    let mix = Mixer {
+        gamma: &gamma,
+        down_buf: &down,
+        down_kind: Kind::Q8_0,
+        down_rows: 260,
+        up_buf: &up,
+        up_kind: Kind::Q4K,
+    };
+    let projections = [
+        Projection {
+            buffer: &qkv,
+            kind: Kind::Q4K,
+            rows: 12288,
+        },
+        Projection {
+            buffer: &ba,
+            kind: Kind::Q8_0,
+            rows: 64,
+        },
+        Projection {
+            buffer: &value,
+            kind: Kind::Q5K,
+            rows: 512,
+        },
+        Projection {
+            buffer: &index,
+            kind: Kind::BF16,
+            rows: 128,
+        },
+        Projection {
+            buffer: &router,
+            kind: Kind::F32,
+            rows: 256,
+        },
+    ];
+    let mut values = |cols| -> Vec<Vec<f32>> {
+        (0..8)
+            .map(|_| (0..cols).map(|_| byte() as f32 / 128. - 1.).collect())
+            .collect()
+    };
+    let streams = values(8192);
+    let mut h = values(4096);
+    h[0].fill(0.);
+    let gates = values(4);
+    for n in [1, 2, 3, 5, 8] {
+        let xs: Vec<_> = streams[..n].iter().map(Vec::as_slice).collect();
+        let inputs: Vec<_> = h[..n].iter().map(Vec::as_slice).collect();
+        let inject: Vec<_> = gates[..n].iter().map(Vec::as_slice).collect();
+        let blend = Blend {
+            weight: &attn,
+            kind: Kind::Q5K,
+            inputs: &inputs,
+            inject: &inject,
+        };
+        let a = mix.project(&xs, None, &projections)?;
+        let jobs: Vec<_> = projections
+            .iter()
+            .flat_map(|p| {
+                a.mixed.iter().map(move |x| Job {
+                    buffer: p.buffer,
+                    kind: p.kind,
+                    rows: p.rows,
+                    offset: 0,
+                    x,
+                })
+            })
+            .collect();
+        let expected = batch(&jobs)?;
+        for (idx, (r, e)) in a.projected.iter().flatten().zip(&expected).enumerate() {
+            assert_close(&format!("post n={n} idx={idx}"), e, r, 0.01, 0.99999);
+        }
+        let jobs: Vec<_> = inputs
+            .iter()
+            .map(|x| Job {
+                buffer: &attn,
+                kind: Kind::Q5K,
+                rows: 2048,
+                offset: 0,
+                x,
+            })
+            .collect();
+        let y = batch(&jobs)?;
+        let b = mix.project(&xs, Some(&blend), &projections[4..])?;
+        let residual = b.residual.as_ref().unwrap();
+        for i in 0..n {
+            let mut reference = streams[i].clone();
+            for (stream, &g) in reference.chunks_exact_mut(2048).zip(&gates[i]) {
+                for (v, z) in stream.iter_mut().zip(&y[i]) {
+                    *v += g * z;
+                }
+            }
+            assert_close("blend", &reference, &residual[i], 0.01, 0.99999);
+        }
+        let rs: Vec<_> = residual.iter().map(Vec::as_slice).collect();
+        let b_ref = mix.project(&rs, None, &projections[4..])?;
+        for i in 0..n {
+            assert_close("blend mix", &b_ref.mixed[i], &b.mixed[i], 1e-5, 0.999999);
+            assert_close(
+                "blend route",
+                &b_ref.projected[0][i],
+                &b.projected[0][i],
+                1e-5,
+                0.999999,
+            );
+        }
+        if n <= 3 {
+            let mut elapsed = [Vec::new(), Vec::new()];
+            for round in 0..12 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = std::time::Instant::now();
+                    if mode == 0 {
+                        let base = mix.project(&xs, None, &[])?;
+                        let pair: Vec<_> = projections[..2]
+                            .iter()
+                            .flat_map(|p| {
+                                base.mixed.iter().map(move |x| Job {
+                                    buffer: p.buffer,
+                                    kind: p.kind,
+                                    rows: p.rows,
+                                    offset: 0,
+                                    x,
+                                })
+                            })
+                            .collect();
+                        std::hint::black_box(batch(&pair)?);
+                    } else {
+                        std::hint::black_box(mix.project(&xs, None, &projections[..2])?);
+                    }
+                    if round > 0 {
+                        elapsed[mode].push(start.elapsed().as_micros());
+                    }
+                }
+            }
+            for samples in &mut elapsed {
+                samples.sort_unstable();
+            }
+            eprintln!(
+                "Delta input n={n} median_us separate={} chained={}",
+                elapsed[0][5], elapsed[1][5]
+            );
+        }
+    }
+    Ok(())
+}

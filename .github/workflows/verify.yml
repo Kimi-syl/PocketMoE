@@ -38,7 +38,7 @@ jobs:
             target/aarch64-apple-ios/release/libpocketmoe.a
             include/pocketmoe.h
       - name: Compare real GPU kernels with CPU (requires a Metal device)
-        run: cargo test --locked --release -p pmoe-metal --features metal --test parity -- --nocapture
+        run: cargo test --locked --release -p pmoe-metal --features metal --test parity -- --nocapture --test-threads=1
       - name: Check ARM expert kernels against the portable dot products
         run: cargo test --locked --release -p pmoe-quant --test simd
       - name: Benchmark direct and adaptive decode with Qwen4 on Metal

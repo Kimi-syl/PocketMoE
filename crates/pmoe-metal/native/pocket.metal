@@ -977,3 +977,50 @@ kernel void pmoe_mixer_combine(
     }
     mixedOut[t * 2048 + j] = acc;
 }
+
+// Reuse one quantized mixed vector across every matrix of the same block
+// size. Q8_0 uses half scales and round-away; Q8_K uses signed reciprocal
+// scales and round-to-even, as in pmoe_quant::Input.
+kernel void pmoe_project_quant(
+    device const float *input [[buffer(0)]],
+    device char *q [[buffer(1)]],
+    device float *d [[buffer(2)]],
+    constant uint &block [[buffer(3)]],
+    uint tid [[thread_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint group = tid / 32;
+    if (block == 32) {
+        float v = input[tid];
+        float scale = simd_max(fabs(v)) / 127.0f;
+        float inv = scale > 0 ? 1.0f / scale : 0.0f;
+        q[tid] = char(clamp(int(round(v * inv)), -127, 127));
+        if (lane == 0) d[group] = float(half(scale));
+    } else {
+        uint base = group * 256 + lane;
+        float v[8];
+        float peak = 0.0f;
+        uint best = 0;
+        for (uint i = 0; i < 8; ++i) {
+            v[i] = input[base + i * 32];
+            if (fabs(v[i]) > fabs(peak)) { peak = v[i]; best = i; }
+        }
+        float maximum = simd_max(fabs(peak));
+        uint index = simd_min(fabs(peak) == maximum ? best * 32 + lane : 256u);
+        peak = simd_shuffle(peak, ushort(index & 31u));
+        float inv = maximum > 0 ? -127.0f / peak : 0.0f;
+        for (uint i = 0; i < 8; ++i) {
+            q[base + i * 32] = char(clamp(int(rint(v[i] * inv)), -127, 127));
+        }
+        if (lane == 0) d[group] = maximum > 0 ? 1.0f / inv : 0.0f;
+    }
+}
+
+kernel void pmoe_residual(
+    device float *streams [[buffer(0)]],
+    device const float *projected [[buffer(1)]],
+    constant float *inject [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    streams[tid] += inject[tid / 2048] * projected[(tid / 8192) * 2048 + tid % 2048];
+}

@@ -326,49 +326,121 @@ pub fn mixer_with_routers(
     r1: Option<(&Buffer, usize)>,
     xs: &[&[f32]],
 ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>)> {
-    ensure!(
-        active()
-            && !xs.is_empty()
-            && xs.len() <= 8
-            && gamma.len() == 8192 * 4
-            && down_kind == Kind::Q8_0
-            && (down_rows == 256 || down_rows == 260)
-            && matches!(up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K),
-        "invalid Metal mixer dispatch"
-    );
-    for x in xs {
-        ensure!(x.len() == 8192, "mixer input must be 8192 floats");
-    }
-    ensure!(
-        down_kind.bytes(8192)? * down_rows <= down_buf.len()
-            && up_kind.bytes(256)? * 8192 <= up_buf.len(),
-        "mixer matrix outside buffer"
-    );
-    if let Some((buf, rows)) = r0 {
-        ensure!(
-            rows > 0 && rows * 2048 * 4 <= buf.len(),
-            "r0 outside buffer"
-        );
-    }
-    if let Some((buf, rows)) = r1 {
-        ensure!(
-            r0.is_some() && rows > 0 && rows * 2048 * 4 <= buf.len(),
-            "r1 outside buffer"
-        );
-    }
-    #[cfg(all(feature = "metal", target_vendor = "apple"))]
-    {
-        measured(|| {
-            apple::dispatch_mixer_route(
-                gamma, down_buf, down_kind, down_rows, up_buf, up_kind, r0, r1, xs,
-            )
+    ensure!(r0.is_some() || r1.is_none(), "missing first router");
+    let projections: Vec<_> = [r0, r1]
+        .into_iter()
+        .flatten()
+        .map(|(buffer, rows)| Projection {
+            buffer,
+            rows,
+            kind: Kind::F32,
         })
-    }
-    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
-    {
-        let _ = (
-            gamma, down_buf, down_kind, down_rows, up_buf, up_kind, r0, r1, xs,
+        .collect();
+    let mix = Mixer {
+        gamma,
+        down_buf,
+        down_kind,
+        down_rows,
+        up_buf,
+        up_kind,
+    };
+    let result = mix.project(xs, None, &projections)?;
+    let mut outputs = result.projected.into_iter();
+    Ok((
+        result.mixed,
+        result.inject,
+        outputs.next().unwrap_or_default(),
+        outputs.next().unwrap_or_default(),
+    ))
+}
+
+/// One 2048-column projection from the mixed representation.
+#[derive(Clone, Copy)]
+pub struct Projection<'a> {
+    pub buffer: &'a Buffer,
+    pub kind: Kind,
+    pub rows: usize,
+}
+
+/// Optional attention output projection (4096 -> 2048) followed by residual
+/// injection into four streams. Caller-owned state is unchanged on failure.
+pub struct Blend<'a> {
+    pub weight: &'a Buffer,
+    pub kind: Kind,
+    pub inputs: &'a [&'a [f32]],
+    pub inject: &'a [&'a [f32]],
+}
+
+pub struct Mixer<'a> {
+    pub gamma: &'a Buffer,
+    pub down_buf: &'a Buffer,
+    pub down_kind: Kind,
+    pub down_rows: usize,
+    pub up_buf: &'a Buffer,
+    pub up_kind: Kind,
+}
+pub struct MixResult {
+    pub mixed: Vec<Vec<f32>>,
+    pub inject: Vec<Vec<f32>>,
+    pub projected: Vec<Vec<Vec<f32>>>,
+    pub residual: Option<Vec<Vec<f32>>>,
+}
+
+impl Mixer<'_> {
+    /// One device submission for optional attention output, residual, mixer
+    /// and up to five independent projections. All offsets are 256 B aligned.
+    pub fn project(
+        &self,
+        xs: &[&[f32]],
+        blend: Option<&Blend<'_>>,
+        projections: &[Projection<'_>],
+    ) -> Result<MixResult> {
+        ensure!(
+            can_dispatch()
+                && !xs.is_empty()
+                && xs.len() <= 8
+                && xs.iter().all(|x| x.len() == 8192)
+                && self.gamma.len() == 8192 * 4
+                && self.down_kind == Kind::Q8_0
+                && matches!(self.down_rows, 256 | 260)
+                && matches!(self.up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+                && self.down_kind.bytes(8192)? * self.down_rows <= self.down_buf.len()
+                && self.up_kind.bytes(256)? * 8192 <= self.up_buf.len(),
+            "invalid Metal mixer dispatch"
         );
+        if let Some(b) = blend {
+            ensure!(
+                matches!(b.kind, Kind::Q4K | Kind::Q5K)
+                    && b.weight.len() >= b.kind.bytes(4096)? * 2048
+                    && b.inputs.len() == xs.len()
+                    && b.inject.len() == xs.len()
+                    && b.inputs.iter().all(|x| x.len() == 4096)
+                    && b.inject.iter().all(|x| x.len() == 4),
+                "invalid mixer residual"
+            );
+        }
+        ensure!(projections.len() <= 5, "too many mixer projections");
+        let mut bytes = xs.len() * 2048 * 4 + 256;
+        for p in projections {
+            ensure!(
+                matches!(
+                    p.kind,
+                    Kind::F32 | Kind::BF16 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K
+                ) && (1..=248320).contains(&p.rows)
+                    && p.rows * p.kind.bytes(2048)? <= p.buffer.len(),
+                "invalid mixer projection"
+            );
+            bytes += (xs.len() * p.rows * 4).next_multiple_of(256);
+        }
+        ensure!(
+            bytes <= 8 * 1024 * 1024,
+            "mixer output exceeds scratch space"
+        );
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        {
+            measured(|| apple::dispatch_mixer(self, xs, blend, projections))
+        }
+        #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
         anyhow::bail!("no Metal device")
     }
 }
