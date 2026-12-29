@@ -310,15 +310,14 @@ pub fn moe(
     moe_with_grouping(xs, tasks, shared, false)
 }
 
-/// Explicitly select tier-2 grouping for parity and timing comparisons.
-pub fn moe_with_grouping(
+/// Validate MoE arguments shared across standalone and cross-layer chained dispatches.
+fn validate_moe(
     xs: &[&[f32]],
     tasks: &[MoeExpertTask<'_>],
     shared: Option<&MoeSharedSpec<'_>>,
-    grouped: bool,
-) -> Result<Vec<Vec<f32>>> {
+) -> Result<()> {
     ensure!(
-        active() && !xs.is_empty() && xs.len() <= 8 && !tasks.is_empty() && tasks.len() <= 64,
+        can_dispatch() && !xs.is_empty() && xs.len() <= 8 && !tasks.is_empty() && tasks.len() <= 64,
         "invalid Metal MoE dispatch"
     );
     for x in xs {
@@ -376,6 +375,17 @@ pub fn moe_with_grouping(
             "shared expert slice outside buffer"
         );
     }
+    Ok(())
+}
+
+/// Explicitly select tier-2 grouping for parity and timing comparisons.
+pub fn moe_with_grouping(
+    xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    grouped: bool,
+) -> Result<Vec<Vec<f32>>> {
+    validate_moe(xs, tasks, shared)?;
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
         measured(|| apple::dispatch_moe(xs, tasks, shared, grouped))
@@ -553,6 +563,7 @@ pub struct DeltaLayer<'a> {
 
 pub struct DeltaLayerResult {
     pub hs: Vec<Vec<f32>>,
+    pub post_moe_hs: Option<Vec<Vec<f32>>>,
     pub ffn_mixed: Vec<Vec<f32>>,
     pub ffn_inject: Vec<Vec<f32>>,
     pub projected: Vec<Vec<Vec<f32>>>,
@@ -561,15 +572,14 @@ pub struct DeltaLayerResult {
 }
 
 impl DeltaLayer<'_> {
-    pub fn run(
+    fn validate(
         &self,
         xs: &[&[f32]],
-        state: &mut FloatBuffer,
+        state: &FloatBuffer,
         state_offset: usize,
         hist_offset: usize,
         projections: &[Projection<'_>],
-        save_replay: bool,
-    ) -> Result<DeltaLayerResult> {
+    ) -> Result<()> {
         ensure!(
             can_dispatch()
                 && !xs.is_empty()
@@ -580,19 +590,27 @@ impl DeltaLayer<'_> {
                 && self.params.len() == 32960
                 && state_offset + 32 * 128 * 128 <= state.len()
                 && hist_offset + 3 * 8192 <= state.len()
+                && self.attn_mix.gamma.len() == 8192 * 4
                 && self.attn_mix.down_kind == Kind::Q8_0
                 && self.attn_mix.down_rows == 260
                 && matches!(self.attn_mix.up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+                && self.attn_mix.down_kind.bytes(8192)? * 260 <= self.attn_mix.down_buf.len()
+                && self.attn_mix.up_kind.bytes(256)? * 8192 <= self.attn_mix.up_buf.len()
+                && self.ffn_mix.gamma.len() == 8192 * 4
                 && self.ffn_mix.down_kind == Kind::Q8_0
                 && self.ffn_mix.down_rows == 260
                 && matches!(self.ffn_mix.up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+                && self.ffn_mix.down_kind.bytes(8192)? * 260 <= self.ffn_mix.down_buf.len()
+                && self.ffn_mix.up_kind.bytes(256)? * 8192 <= self.ffn_mix.up_buf.len()
                 && self.qkvz.rows == 12288
                 && matches!(self.qkvz.kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+                && self.qkvz.kind.bytes(2048)? * 12288 <= self.qkvz.buffer.len()
                 && self.ba.rows == 64
                 && matches!(
                     self.ba.kind,
                     Kind::F32 | Kind::BF16 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K
                 )
+                && self.ba.kind.bytes(2048)? * 64 <= self.ba.buffer.len()
                 && matches!(self.ssm_out_kind, Kind::Q4K | Kind::Q5K)
                 && self.ssm_out.len() >= self.ssm_out_kind.bytes(4096)? * 2048
                 && projections.len() <= 3,
@@ -608,6 +626,19 @@ impl DeltaLayer<'_> {
                 "invalid DeltaLayer projection"
             );
         }
+        Ok(())
+    }
+
+    pub fn run(
+        &self,
+        xs: &[&[f32]],
+        state: &mut FloatBuffer,
+        state_offset: usize,
+        hist_offset: usize,
+        projections: &[Projection<'_>],
+        save_replay: bool,
+    ) -> Result<DeltaLayerResult> {
+        self.validate(xs, state, state_offset, hist_offset, projections)?;
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         {
             measured(|| {
@@ -634,5 +665,142 @@ impl DeltaLayer<'_> {
             );
             anyhow::bail!("no Metal device")
         }
+    }
+}
+
+/// Chain layer[i].moe + residual into hs + layer[i+1].delta_layer in ONE Metal command buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_and_delta(
+    moe_xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    ffn_inject: &[&[f32]],
+    hs: &[&[f32]],
+    next_delta: &DeltaLayer<'_>,
+    state: &mut FloatBuffer,
+    state_offset: usize,
+    hist_offset: usize,
+    projections: &[Projection<'_>],
+    save_post_hs: bool,
+    save_replay: bool,
+) -> Result<DeltaLayerResult> {
+    validate_moe(moe_xs, tasks, shared)?;
+    ensure!(
+        hs.len() == moe_xs.len()
+            && ffn_inject.len() == moe_xs.len()
+            && ffn_inject.iter().all(|g| g.len() == 4),
+        "invalid Metal moe_and_delta inputs"
+    );
+    next_delta.validate(hs, state, state_offset, hist_offset, projections)?;
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        measured(|| {
+            apple::dispatch_moe_and_delta(
+                moe_xs,
+                tasks,
+                shared,
+                ffn_inject,
+                hs,
+                next_delta,
+                state,
+                state_offset,
+                hist_offset,
+                projections,
+                save_post_hs,
+                save_replay,
+            )
+        })
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        let _ = (
+            moe_xs,
+            tasks,
+            shared,
+            ffn_inject,
+            hs,
+            next_delta,
+            state,
+            state_offset,
+            hist_offset,
+            projections,
+            save_post_hs,
+            save_replay,
+        );
+        anyhow::bail!("no Metal device")
+    }
+}
+
+/// Chain layer[i].moe + residual into hs + layer[i+1].mixer + projections in ONE Metal command buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_and_mixer(
+    moe_xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    ffn_inject: &[&[f32]],
+    hs: &[&[f32]],
+    next_mix: &Mixer<'_>,
+    projections: &[Projection<'_>],
+    save_post_hs: bool,
+) -> Result<MixResult> {
+    validate_moe(moe_xs, tasks, shared)?;
+    ensure!(
+        hs.len() == moe_xs.len()
+            && hs.iter().all(|x| x.len() == 8192)
+            && ffn_inject.len() == moe_xs.len()
+            && ffn_inject.iter().all(|g| g.len() == 4)
+            && next_mix.gamma.len() == 8192 * 4
+            && next_mix.down_kind == Kind::Q8_0
+            && matches!(next_mix.down_rows, 256 | 260)
+            && matches!(next_mix.up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+            && next_mix.down_kind.bytes(8192)? * next_mix.down_rows <= next_mix.down_buf.len()
+            && next_mix.up_kind.bytes(256)? * 8192 <= next_mix.up_buf.len()
+            && projections.len() <= 5,
+        "invalid Metal moe_and_mixer dispatch"
+    );
+    let mut bytes = hs.len() * 2048 * 4 + 256;
+    for p in projections {
+        ensure!(
+            matches!(
+                p.kind,
+                Kind::F32 | Kind::BF16 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K
+            ) && (1..=248320).contains(&p.rows)
+                && p.rows * p.kind.bytes(2048)? <= p.buffer.len(),
+            "invalid moe_and_mixer projection"
+        );
+        bytes += (hs.len() * p.rows * 4).next_multiple_of(256);
+    }
+    ensure!(
+        bytes <= 8 * 1024 * 1024,
+        "moe_and_mixer output exceeds scratch space"
+    );
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        measured(|| {
+            apple::dispatch_moe_and_mixer(
+                moe_xs,
+                tasks,
+                shared,
+                ffn_inject,
+                hs,
+                next_mix,
+                projections,
+                save_post_hs,
+            )
+        })
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        let _ = (
+            moe_xs,
+            tasks,
+            shared,
+            ffn_inject,
+            hs,
+            next_mix,
+            projections,
+            save_post_hs,
+        );
+        anyhow::bail!("no Metal device")
     }
 }

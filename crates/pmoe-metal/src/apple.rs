@@ -149,6 +149,43 @@ unsafe extern "C" {
         replay_ba_out: *mut f32,
         time: *mut u64,
     ) -> bool;
+    fn pm_gpu_moe_delta(
+        tokens_in: *const RawMoeTokenIn,
+        token_count: usize,
+        tasks: *const RawMoeTask,
+        task_count: usize,
+        shared: *const RawMoeShared,
+        ffn_inject: *const f32,
+        next_spec: *const RawDeltaSpec,
+        state_handle: *mut c_void,
+        state_offset: u32,
+        hist_offset: u32,
+        projections: *const RawProjection,
+        count: usize,
+        x_in: *mut f32,
+        post_hs_out: *mut f32,
+        mixed_out: *mut f32,
+        inject_out: *mut f32,
+        replay_qkv_out: *mut f32,
+        replay_ba_out: *mut f32,
+        time: *mut u64,
+    ) -> bool;
+    fn pm_gpu_moe_mixer(
+        tokens_in: *const RawMoeTokenIn,
+        token_count: usize,
+        tasks: *const RawMoeTask,
+        task_count: usize,
+        shared: *const RawMoeShared,
+        ffn_inject: *const f32,
+        next_mix: *const RawMixerSpec,
+        projections: *const RawProjection,
+        count: usize,
+        x_in: *mut f32,
+        post_hs_out: *mut f32,
+        mixed_out: *mut f32,
+        inject_out: *mut f32,
+        time: *mut u64,
+    ) -> bool;
 }
 fn command_error() -> String {
     // SAFETY: the backend returns a NUL-terminated thread-local string. Copy
@@ -599,6 +636,7 @@ pub(super) fn dispatch_delta_layer(
     };
     Ok(DeltaLayerResult {
         hs: split(input, 8192),
+        post_moe_hs: None,
         ffn_mixed: split(mixed, 2048),
         ffn_inject: split(inject, 4),
         projected: outputs
@@ -608,5 +646,335 @@ pub(super) fn dispatch_delta_layer(
             .collect(),
         replay_qkv: split(replay_qkv, 8192),
         replay_ba: split(replay_ba, 64),
+    })
+}
+
+fn build_moe_raw<'a>(
+    xs: &'a [&'a [f32]],
+    tasks: &'a [MoeExpertTask<'a>],
+    shared: Option<&'a MoeSharedSpec<'a>>,
+) -> Result<(
+    Vec<Input<'a>>,
+    Vec<Input<'a>>,
+    Vec<RawMoeTask>,
+    Option<RawMoeShared>,
+)> {
+    let routed_kind = tasks[0].gate_kind;
+    let routed_inputs: Vec<_> = xs.iter().map(|x| Input::new(routed_kind, x)).collect();
+    let same_shared = shared.is_some_and(|s| s.gate_kind.block().0 == routed_kind.block().0);
+    let shared_inputs: Vec<_> = match shared {
+        Some(s) if !same_shared => xs.iter().map(|x| Input::new(s.gate_kind, x)).collect(),
+        _ => vec![],
+    };
+    let raw_tasks: Vec<_> = tasks
+        .iter()
+        .map(|t| -> Result<_> {
+            Ok(RawMoeTask {
+                handle: shared_handle(t.buffer)?,
+                gate_offset: t.gate_offset.try_into()?,
+                up_offset: t.up_offset.try_into()?,
+                down_offset: t.down_offset.try_into()?,
+                gate_kind: t.gate_kind as u32,
+                up_kind: t.up_kind as u32,
+                down_kind: t.down_kind as u32,
+                gate_stride: t.gate_kind.bytes(2048)?.try_into()?,
+                up_stride: t.up_kind.bytes(2048)?.try_into()?,
+                down_stride: t.down_kind.bytes(512)?.try_into()?,
+                token: t.token.try_into()?,
+                weight: t.weight,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let raw_shared = match shared {
+        Some(s) => Some(RawMoeShared {
+            gate_handle: shared_handle(s.gate_buf)?,
+            up_handle: shared_handle(s.up_buf)?,
+            down_handle: shared_handle(s.down_buf)?,
+            gate_offset: 0,
+            up_offset: 0,
+            down_offset: 0,
+            gate_kind: s.gate_kind as u32,
+            up_kind: s.up_kind as u32,
+            down_kind: s.down_kind as u32,
+            gate_stride: s.gate_kind.bytes(2048)?.try_into()?,
+            up_stride: s.up_kind.bytes(2048)?.try_into()?,
+            down_stride: s.down_kind.bytes(512)?.try_into()?,
+        }),
+        None => None,
+    };
+    Ok((routed_inputs, shared_inputs, raw_tasks, raw_shared))
+}
+
+fn build_moe_tokens(
+    routed_inputs: &[Input<'_>],
+    shared_inputs: &[Input<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+) -> Vec<RawMoeTokenIn> {
+    let same_shared = shared.is_some() && shared_inputs.is_empty();
+    (0..routed_inputs.len())
+        .map(|t| {
+            let (rq, rd) = routed_inputs[t].quantized();
+            let (sq, sd, alpha, sd_bytes) = if let Some(s) = shared {
+                let (q, d) = if same_shared {
+                    (rq, rd)
+                } else {
+                    shared_inputs[t].quantized()
+                };
+                (
+                    q.as_ptr(),
+                    d.as_ptr(),
+                    s.alphas[t],
+                    std::mem::size_of_val(d),
+                )
+            } else {
+                (std::ptr::null(), std::ptr::null(), 0.0, 0)
+            };
+            RawMoeTokenIn {
+                routed_q: rq.as_ptr(),
+                routed_d: rd.as_ptr(),
+                routed_d_bytes: std::mem::size_of_val(rd) as u32,
+                shared_q: sq,
+                shared_d: sd,
+                shared_d_bytes: sd_bytes as u32,
+                shared_alpha: alpha,
+            }
+        })
+        .collect()
+}
+
+fn make_raw_mix(m: &Mixer<'_>) -> Result<RawMixerSpec> {
+    Ok(RawMixerSpec {
+        gamma_handle: shared_handle(m.gamma)?,
+        down_handle: shared_handle(m.down_buf)?,
+        down_kind: m.down_kind as u32,
+        down_rows: m.down_rows as u32,
+        down_stride: m.down_kind.bytes(8192)?.try_into()?,
+        up_handle: shared_handle(m.up_buf)?,
+        up_kind: m.up_kind as u32,
+        up_stride: m.up_kind.bytes(256)?.try_into()?,
+    })
+}
+
+fn split_rows(mut flat: Vec<f32>, cols: usize) -> Vec<Vec<f32>> {
+    if flat.is_empty() {
+        return vec![];
+    }
+    let count = flat.len() / cols;
+    if count == 1 {
+        return vec![flat];
+    }
+    let last = flat.split_off((count - 1) * cols);
+    let mut rows: Vec<_> = flat.chunks_exact(cols).map(<[f32]>::to_vec).collect();
+    rows.push(last);
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_moe_and_delta(
+    moe_xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    ffn_inject: &[&[f32]],
+    hs: &[&[f32]],
+    next_delta: &DeltaLayer<'_>,
+    state: &mut FloatBuffer,
+    state_offset: usize,
+    hist_offset: usize,
+    projections: &[Projection<'_>],
+    save_post_hs: bool,
+    save_replay: bool,
+) -> Result<DeltaLayerResult> {
+    let n = hs.len();
+    let (routed_inputs, shared_inputs, raw_tasks, raw_shared) =
+        build_moe_raw(moe_xs, tasks, shared)?;
+    let raw_tokens = build_moe_tokens(&routed_inputs, &shared_inputs, shared);
+    let inject_flat = ffn_inject.concat();
+    let mut input = hs.concat();
+    let mut post_hs = if save_post_hs {
+        vec![0f32; n * 8192]
+    } else {
+        vec![]
+    };
+    let mut mixed = vec![0f32; n * 2048];
+    let mut inject = vec![0f32; n * 4];
+    let mut outputs: Vec<_> = projections.iter().map(|p| vec![0f32; n * p.rows]).collect();
+    let raw_projs: Vec<_> = projections
+        .iter()
+        .zip(&mut outputs)
+        .map(|(p, v)| -> Result<_> {
+            Ok(RawProjection {
+                handle: shared_handle(p.buffer)?,
+                kind: p.kind as u32,
+                rows: p.rows.try_into()?,
+                stride: p.kind.bytes(2048)?.try_into()?,
+                result: v.as_mut_ptr(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let spec = RawDeltaSpec {
+        attn_mix: make_raw_mix(&next_delta.attn_mix)?,
+        qkvz_handle: shared_handle(next_delta.qkvz.buffer)?,
+        qkvz_kind: next_delta.qkvz.kind as u32,
+        qkvz_stride: next_delta.qkvz.kind.bytes(2048)?.try_into()?,
+        ba_handle: shared_handle(next_delta.ba.buffer)?,
+        ba_kind: next_delta.ba.kind as u32,
+        ba_stride: next_delta.ba.kind.bytes(2048)?.try_into()?,
+        params_handle: float_handle(next_delta.params)?,
+        ssm_out_handle: shared_handle(next_delta.ssm_out)?,
+        ssm_out_kind: next_delta.ssm_out_kind as u32,
+        ssm_out_stride: next_delta.ssm_out_kind.bytes(4096)?.try_into()?,
+        ffn_mix: make_raw_mix(&next_delta.ffn_mix)?,
+    };
+    let save_count = if save_replay { n.saturating_sub(1) } else { 0 };
+    let mut replay_qkv = vec![0f32; save_count * 8192];
+    let mut replay_ba = vec![0f32; save_count * 64];
+    let mut ns = 0u64;
+    ensure!(
+        unsafe {
+            pm_gpu_moe_delta(
+                raw_tokens.as_ptr(),
+                n,
+                raw_tasks.as_ptr(),
+                raw_tasks.len(),
+                raw_shared
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                inject_flat.as_ptr(),
+                &spec,
+                float_handle(state)?,
+                state_offset.try_into()?,
+                hist_offset.try_into()?,
+                raw_projs.as_ptr(),
+                raw_projs.len(),
+                input.as_mut_ptr(),
+                if save_post_hs {
+                    post_hs.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                mixed.as_mut_ptr(),
+                inject.as_mut_ptr(),
+                if save_count > 0 {
+                    replay_qkv.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if save_count > 0 {
+                    replay_ba.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                &mut ns,
+            )
+        },
+        "Metal fused MoE+DeltaNet command failed: {}",
+        command_error()
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    Ok(DeltaLayerResult {
+        hs: split_rows(input, 8192),
+        post_moe_hs: save_post_hs.then(|| split_rows(post_hs, 8192)),
+        ffn_mixed: split_rows(mixed, 2048),
+        ffn_inject: split_rows(inject, 4),
+        projected: outputs
+            .into_iter()
+            .zip(projections)
+            .map(|(v, p)| split_rows(v, p.rows))
+            .collect(),
+        replay_qkv: split_rows(replay_qkv, 8192),
+        replay_ba: split_rows(replay_ba, 64),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_moe_and_mixer(
+    moe_xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    ffn_inject: &[&[f32]],
+    hs: &[&[f32]],
+    next_mix: &Mixer<'_>,
+    projections: &[Projection<'_>],
+    save_post_hs: bool,
+) -> Result<MixResult> {
+    let n = hs.len();
+    let (routed_inputs, shared_inputs, raw_tasks, raw_shared) =
+        build_moe_raw(moe_xs, tasks, shared)?;
+    let raw_tokens = build_moe_tokens(&routed_inputs, &shared_inputs, shared);
+    let inject_flat = ffn_inject.concat();
+    let mut input = hs.concat();
+    let mut post_hs = if save_post_hs {
+        vec![0f32; n * 8192]
+    } else {
+        vec![]
+    };
+    let mut mixed = vec![0f32; n * 2048];
+    let mut inject = vec![0f32; if next_mix.down_rows == 260 { n * 4 } else { 0 }];
+    let mut outputs: Vec<_> = projections.iter().map(|p| vec![0f32; n * p.rows]).collect();
+    let raw_projs: Vec<_> = projections
+        .iter()
+        .zip(&mut outputs)
+        .map(|(p, v)| -> Result<_> {
+            Ok(RawProjection {
+                handle: shared_handle(p.buffer)?,
+                kind: p.kind as u32,
+                rows: p.rows.try_into()?,
+                stride: p.kind.bytes(2048)?.try_into()?,
+                result: v.as_mut_ptr(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let raw_mix = make_raw_mix(next_mix)?;
+    let mut ns = 0u64;
+    ensure!(
+        unsafe {
+            pm_gpu_moe_mixer(
+                raw_tokens.as_ptr(),
+                n,
+                raw_tasks.as_ptr(),
+                raw_tasks.len(),
+                raw_shared
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                inject_flat.as_ptr(),
+                &raw_mix,
+                raw_projs.as_ptr(),
+                raw_projs.len(),
+                input.as_mut_ptr(),
+                if save_post_hs {
+                    post_hs.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                mixed.as_mut_ptr(),
+                if inject.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    inject.as_mut_ptr()
+                },
+                &mut ns,
+            )
+        },
+        "Metal fused MoE+Mixer command failed: {}",
+        command_error()
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    Ok(MixResult {
+        mixed: split_rows(mixed, 2048),
+        inject: if inject.is_empty() {
+            vec![vec![]; n]
+        } else {
+            split_rows(inject, 4)
+        },
+        projected: outputs
+            .into_iter()
+            .zip(projections)
+            .map(|(v, p)| split_rows(v, p.rows))
+            .collect(),
+        residual: Some(if save_post_hs {
+            split_rows(post_hs, 8192)
+        } else {
+            split_rows(input, 8192)
+        }),
     })
 }

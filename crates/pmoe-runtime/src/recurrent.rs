@@ -9,6 +9,12 @@ pub struct DeltaReplay {
     qkv: Vec<f32>,
     ba: Vec<f32>,
 }
+impl DeltaReplay {
+    pub(crate) fn set(&mut self, qkv: Vec<f32>, ba: Vec<f32>) {
+        self.qkv = qkv;
+        self.ba = ba;
+    }
+}
 pub struct Delta {
     qkvz: Matrix,
     ba: Matrix,
@@ -116,6 +122,24 @@ impl Delta {
             });
         result
     }
+    pub(crate) fn metal_layer<'a>(
+        &'a self,
+        attn_mix: &'a crate::Mixer,
+        ffn_mix: &'a crate::Mixer,
+    ) -> Option<pmoe_metal::DeltaLayer<'a>> {
+        if !self.params_gpu.is_shared() {
+            return None;
+        }
+        Some(pmoe_metal::DeltaLayer {
+            attn_mix: attn_mix.metal()?,
+            qkvz: self.qkvz.projection(),
+            ba: self.ba.projection(),
+            params: &self.params_gpu,
+            ssm_out: &self.output.data,
+            ssm_out_kind: self.output.shape.kind,
+            ffn_mix: ffn_mix.metal()?,
+        })
+    }
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn forward_layer_gpu(
         &self,
@@ -132,20 +156,10 @@ impl Delta {
         Vec<Vec<f32>>,
         Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
     )> {
-        if hs.len() > 8 || !self.params_gpu.is_shared() || !seq.state_buffer().is_shared() {
+        if hs.len() > 8 || !seq.state_buffer().is_shared() {
             return None;
         }
-        let attn_gpu = attn_mix.metal()?;
-        let ffn_gpu = ffn_mix.metal()?;
-        let layer = pmoe_metal::DeltaLayer {
-            attn_mix: attn_gpu,
-            qkvz: self.qkvz.projection(),
-            ba: self.ba.projection(),
-            params: &self.params_gpu,
-            ssm_out: &self.output.data,
-            ssm_out_kind: self.output.shape.kind,
-            ffn_mix: ffn_gpu,
-        };
+        let layer = self.metal_layer(attn_mix, ffn_mix)?;
         let routers: Vec<_> = std::iter::once(cur)
             .chain(next)
             .map(crate::Moe::router_projection)

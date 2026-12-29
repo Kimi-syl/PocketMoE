@@ -10,7 +10,7 @@ mod recurrent;
 use anyhow::{Result, ensure};
 use attention::Qsa;
 use math::Matrix;
-use moe::{Mixer, Moe, combine};
+use moe::{ChainNext, ChainOutcome, Mixer, Moe, combine};
 use pmoe_cache::Ring;
 use pmoe_format::Archive;
 pub use pmoe_memory::{MAX_CTX, Sequence};
@@ -206,9 +206,27 @@ impl Model {
         let totals = &mut self.totals;
         let prefetch = self.prefetch;
         let chained = self.chained;
+        #[allow(clippy::type_complexity)]
+        enum PendingNext {
+            None,
+            DeltaFfn {
+                ffn_inputs: Vec<Vec<f32>>,
+                ffn_injects: Vec<Vec<f32>>,
+                pre_logits: Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
+            },
+            QsaInputs {
+                xs: Vec<Vec<f32>>,
+                inject: Vec<Vec<f32>>,
+                qs: Vec<Vec<f32>>,
+                ks: Vec<Vec<f32>>,
+                vs: Vec<Vec<f32>>,
+                iks: Vec<Vec<f32>>,
+            },
+        }
         std::thread::scope(|scope| -> Result<()> {
             let mut ple_job =
                 Some(scope.spawn(move || ple_ref.rows_batch_from_pair(ple_prev, ple_older, ids)));
+            let mut pending = PendingNext::None;
             for (i, l) in layers.iter().enumerate() {
                 let metal_start = pmoe_metal::gpu_ns();
                 let start = Instant::now();
@@ -234,56 +252,187 @@ impl Model {
                 } else {
                     None
                 };
-                let (ffn_inputs, ffn_injects, pre_logits) = match &l.attn {
-                    Attention::Delta(d) if chained => {
-                        let slot = i - i / 4;
-                        let gpu_res = d.forward_layer_gpu(
-                            &l.attn_mix,
-                            &l.ffn_mix,
-                            &mut hs,
-                            seq,
-                            slot,
-                            &l.moe,
-                            next,
-                            trace.as_deref_mut().map(|tr| &mut tr.delta[slot]),
-                        );
-                        if let Some(res) = gpu_res {
-                            res
-                        } else {
-                            let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
-                            let (ys, inject, output) =
-                                d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
+                let (ffn_inputs, ffn_injects, pre_logits) =
+                    match std::mem::replace(&mut pending, PendingNext::None) {
+                        PendingNext::DeltaFfn {
+                            ffn_inputs,
+                            ffn_injects,
+                            pre_logits,
+                        } => (ffn_inputs, ffn_injects, pre_logits),
+                        PendingNext::QsaInputs {
+                            xs,
+                            inject,
+                            qs,
+                            ks,
+                            vs,
+                            iks,
+                        } => {
+                            let Attention::Sparse(a) = &l.attn else {
+                                unreachable!("QSA pending state on Delta layer");
+                            };
+                            let (ys, inject, output) = a.attend_precomputed(
+                                &xs,
+                                inject,
+                                qs,
+                                ks,
+                                vs,
+                                iks,
+                                seq,
+                                i / 4,
+                                base_pos,
+                            )?;
                             l.ffn_mix.after_attention(
                                 &mut hs, output, &ys, &inject, &l.moe, next, chained,
                             )
                         }
-                    }
-                    Attention::Delta(d) => {
-                        let slot = i - i / 4;
-                        let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
-                        let (ys, inject, output) =
-                            d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
-                        l.ffn_mix
-                            .after_attention(&mut hs, output, &ys, &inject, &l.moe, next, chained)
-                    }
-                    Attention::Sparse(a) => {
-                        let (ys, inject, output) =
-                            a.attend(&l.attn_mix, &hs, seq, i / 4, base_pos, chained)?;
-                        l.ffn_mix
-                            .after_attention(&mut hs, output, &ys, &inject, &l.moe, next, chained)
-                    }
-                };
+                        PendingNext::None => match &l.attn {
+                            Attention::Delta(d) if chained => {
+                                let slot = i - i / 4;
+                                let gpu_res = d.forward_layer_gpu(
+                                    &l.attn_mix,
+                                    &l.ffn_mix,
+                                    &mut hs,
+                                    seq,
+                                    slot,
+                                    &l.moe,
+                                    next,
+                                    trace.as_deref_mut().map(|tr| &mut tr.delta[slot]),
+                                );
+                                if let Some(res) = gpu_res {
+                                    res
+                                } else {
+                                    let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
+                                    let (ys, inject, output) =
+                                        d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
+                                    l.ffn_mix.after_attention(
+                                        &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                                    )
+                                }
+                            }
+                            Attention::Delta(d) => {
+                                let slot = i - i / 4;
+                                let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
+                                let (ys, inject, output) =
+                                    d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
+                                l.ffn_mix.after_attention(
+                                    &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                                )
+                            }
+                            Attention::Sparse(a) => {
+                                let (ys, inject, output) =
+                                    a.attend(&l.attn_mix, &hs, seq, i / 4, base_pos, chained)?;
+                                l.ffn_mix.after_attention(
+                                    &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                                )
+                            }
+                        },
+                    };
                 metrics.attention_us = start.elapsed().as_micros() as u64;
                 let expert_start = Instant::now();
-                let moe_ys = l.moe.forward_batch_with_logits(
+                // Cross-layer chain layer[i].moe into layer[i+1] (except i==0 where PLE runs before layer 1).
+                let chain = if chained && i > 0 && b <= 8 {
+                    if let Some(next_layer) = layers.get(i + 1) {
+                        match &next_layer.attn {
+                            Attention::Delta(nd) if seq.state_buffer().is_shared() => {
+                                if let Some(next_delta) =
+                                    nd.metal_layer(&next_layer.attn_mix, &next_layer.ffn_mix)
+                                {
+                                    let next_slot = (i + 1) - (i + 1) / 4;
+                                    let (state_offset, hist_offset) =
+                                        Sequence::delta_offsets(next_slot);
+                                    let next_next = if prefetch {
+                                        layers.get(i + 2).map(|l| &l.moe)
+                                    } else {
+                                        None
+                                    };
+                                    let routers: Vec<_> = std::iter::once(&next_layer.moe)
+                                        .chain(next_next)
+                                        .map(Moe::router_projection)
+                                        .collect();
+                                    ChainNext::Delta {
+                                        next_delta,
+                                        state: seq.state_buffer(),
+                                        state_offset,
+                                        hist_offset,
+                                        routers,
+                                        save_replay: trace.is_some(),
+                                    }
+                                } else {
+                                    ChainNext::None
+                                }
+                            }
+                            Attention::Sparse(nq) => {
+                                if let Some(next_mix) = next_layer.attn_mix.metal() {
+                                    ChainNext::Mixer {
+                                        next_mix,
+                                        projections: nq.input_projections().to_vec(),
+                                    }
+                                } else {
+                                    ChainNext::None
+                                }
+                            }
+                            _ => ChainNext::None,
+                        }
+                    } else {
+                        ChainNext::None
+                    }
+                } else {
+                    ChainNext::None
+                };
+                let outcome = l.moe.forward_batch_chained(
                     &ffn_inputs,
+                    &hs,
+                    &ffn_injects,
                     ring,
                     next,
                     pre_logits,
+                    chain,
                     &mut metrics,
                 )?;
-                for ((h, y), inj) in hs.iter_mut().zip(&moe_ys).zip(&ffn_injects) {
-                    combine(h, y, inj);
+                let mut observed_already = false;
+                match outcome {
+                    ChainOutcome::Plain(moe_ys) => {
+                        for ((h, y), inj) in hs.iter_mut().zip(&moe_ys).zip(&ffn_injects) {
+                            combine(h, y, inj);
+                        }
+                    }
+                    ChainOutcome::Delta(res) => {
+                        let post_hs = res.post_moe_hs.expect("missing post_moe_hs");
+                        observe(i, &post_hs);
+                        observed_already = true;
+                        hs = res.hs;
+                        if let Some(ref mut tr) = trace {
+                            let next_slot = (i + 1) - (i + 1) / 4;
+                            let rep = &mut tr.delta[next_slot];
+                            if rep.len() < save {
+                                rep.resize_with(save, DeltaReplay::default);
+                            }
+                            for (dst, (qkv, ba)) in rep
+                                .iter_mut()
+                                .zip(res.replay_qkv.into_iter().zip(res.replay_ba))
+                            {
+                                dst.set(qkv, ba);
+                            }
+                        }
+                        let mut scores = res.projected.into_iter();
+                        pending = PendingNext::DeltaFfn {
+                            ffn_inputs: res.ffn_mixed,
+                            ffn_injects: res.ffn_inject,
+                            pre_logits: Some((scores.next().unwrap(), scores.next())),
+                        };
+                    }
+                    ChainOutcome::Mixer(res) => {
+                        hs = res.residual.expect("missing moe_mixer residual");
+                        let mut projs = res.projected.into_iter();
+                        pending = PendingNext::QsaInputs {
+                            xs: res.mixed,
+                            inject: res.inject,
+                            qs: projs.next().unwrap(),
+                            ks: projs.next().unwrap(),
+                            vs: projs.next().unwrap(),
+                            iks: projs.next().unwrap(),
+                        };
+                    }
                 }
                 metrics.expert_us = expert_start.elapsed().as_micros() as u64;
                 metrics.total_us = start.elapsed().as_micros() as u64;
@@ -309,7 +458,9 @@ impl Model {
                 total.prefetched += metrics.prefetched;
                 total.prefetch_hits += metrics.prefetch_hits;
                 metrics_out.push(metrics);
-                observe(i, &hs);
+                if !observed_already {
+                    observe(i, &hs);
+                }
             }
             Ok(())
         })?;

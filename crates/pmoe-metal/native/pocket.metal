@@ -1170,124 +1170,6 @@ kernel void pmoe_mixer_combine(
     mixedOut[t * 2048 + j] = acc;
 }
 
-// ---------- Fused DeltaNet recurrent step ----------
-// paramsBuf layout: [0..32) a, [32..64) dt, [64..192) gamma, [192..32960) conv (4*8192).
-
-kernel void pmoe_delta_conv_norm(
-    device float *qkvzBuf [[buffer(0)]],
-    device float *stateBuf [[buffer(1)]],
-    device const float *paramsBuf [[buffer(2)]],
-    device float *replayQkv [[buffer(3)]],
-    constant DeltaStepParams &p [[buffer(4)]],
-    uint tid [[thread_position_in_grid]],
-    ushort simdLane [[thread_index_in_simdgroup]])
-{
-    uint sg = tid / 32;
-    uint lane = uint(simdLane);
-    if (sg >= 64) return;
-    uint base = sg * 128;
-    device float *qkv = qkvzBuf + p.qkvzOffset;
-    device float *hist = stateBuf + p.histOffset;
-    device const float *convW = paramsBuf + 192;
-    float v[4];
-    for (uint k = 0; k < 4; ++k) {
-        uint i = base + k * 32 + lane;
-        float raw = qkv[i];
-        if (p.saveReplay) {
-            replayQkv[p.replayOffset + i] = raw;
-        }
-        float h0 = hist[i];
-        float h1 = hist[8192 + i];
-        float h2 = hist[16384 + i];
-        float acc = h0 * convW[4 * i + 0]
-                  + h1 * convW[4 * i + 1]
-                  + h2 * convW[4 * i + 2]
-                  + raw * convW[4 * i + 3];
-        v[k] = acc / (1.0f + exp(-acc));
-        hist[i] = h1;
-        hist[8192 + i] = h2;
-        hist[16384 + i] = raw;
-    }
-    if (sg < 32) {
-        float sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
-        float sumSq = simd_sum(sq);
-        float s = rsqrt((sumSq + 1e-6f) * (1.0f / 128.0f));
-        const float invSqrt128 = 0.08838834764831845f;
-        for (uint k = 0; k < 4; ++k) {
-            qkv[base + k * 32 + lane] = (v[k] * s) * invSqrt128;
-        }
-    } else {
-        for (uint k = 0; k < 4; ++k) {
-            qkv[base + k * 32 + lane] = v[k];
-        }
-    }
-}
-
-kernel void pmoe_delta_recur(
-    device const float *qkvzBuf [[buffer(0)]],
-    device const float *baBuf [[buffer(1)]],
-    device float *stateBuf [[buffer(2)]],
-    device const float *paramsBuf [[buffer(3)]],
-    device float *deltaMid [[buffer(4)]],
-    constant DeltaStepParams &p [[buffer(5)]],
-    uint tid [[thread_position_in_grid]],
-    ushort simdLane [[thread_index_in_simdgroup]])
-{
-    uint sg = tid / 32;
-    uint lane = uint(simdLane);
-    if (sg >= 4096) return;
-    uint h = sg / 128;
-    uint j = sg % 128;
-    uint at = (h & 15u) * 128;
-    device const float *qkv = qkvzBuf + p.qkvzOffset;
-    device const float *ba = baBuf + p.baOffset;
-    float beta = 1.0f / (1.0f + exp(-ba[h]));
-    float alpha = ba[h + 32] + paramsBuf[32 + h];
-    float sp = (alpha > 20.0f) ? alpha : log(1.0f + exp(alpha));
-    float decay = exp(paramsBuf[h] * sp);
-    device float4 *rowPtr = (device float4 *)(stateBuf + p.stateOffset + (h * 128 + j) * 128);
-    float4 r4 = rowPtr[lane] * decay;
-    float4 k4 = ((device const float4 *)(qkv + 2048 + at))[lane];
-    float4 q4 = ((device const float4 *)(qkv + at))[lane];
-    float dk = simd_sum(dot(r4, k4));
-    float d = beta * (qkv[4096 + h * 128 + j] - dk);
-    r4 = fma(d, k4, r4);
-    rowPtr[lane] = r4;
-    float dq = simd_sum(dot(r4, q4));
-    if (lane == 0) {
-        deltaMid[h * 128 + j] = dq * 0.08838834764831845f;
-    }
-}
-
-kernel void pmoe_delta_norm_gate(
-    device const float *deltaMid [[buffer(0)]],
-    device const float *qkvzBuf [[buffer(1)]],
-    device const float *paramsBuf [[buffer(2)]],
-    device float *yOut [[buffer(3)]],
-    constant DeltaStepParams &p [[buffer(4)]],
-    uint tid [[thread_position_in_grid]],
-    ushort simdLane [[thread_index_in_simdgroup]])
-{
-    uint h = tid / 32;
-    uint lane = uint(simdLane);
-    if (h >= 32) return;
-    device const float *mid = deltaMid + h * 128;
-    device const float *z = qkvzBuf + p.qkvzOffset + 8192 + h * 128;
-    device const float *gamma = paramsBuf + 64;
-    device float *dst = yOut + p.yOffset + h * 128;
-    float v[4];
-    float sq = 0.0f;
-    for (uint k = 0; k < 4; ++k) {
-        v[k] = mid[k * 32 + lane];
-        sq = fma(v[k], v[k], sq);
-    }
-    float invRms = rsqrt(simd_sum(sq) * (1.0f / 128.0f) + 1e-6f);
-    for (uint k = 0; k < 4; ++k) {
-        uint idx = k * 32 + lane;
-        dst[idx] = ((v[k] * invRms) * gamma[idx]) * (1.0f / (1.0f + exp(-z[idx])));
-    }
-}
-
 // Chain boundaries must reproduce the CPU's separate multiply and add,
 // and quantize the same bytes even on values bordering a half-integer.
 // Keep fast math in the matrix kernels. Restrict the stricter FP mode to
@@ -1350,6 +1232,135 @@ kernel void pmoe_residual(
     uint tid [[thread_position_in_grid]])
 {
     streams[tid] += inject[tid / 2048] * projected[(tid / 8192) * 2048 + tid % 2048];
+}
+
+kernel void pmoe_residual_save(
+    device float *streams [[buffer(0)]],
+    device const float *projected [[buffer(1)]],
+    constant float *inject [[buffer(2)]],
+    device float *saved [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    float v = streams[tid] + inject[tid / 2048] * projected[(tid / 8192) * 2048 + tid % 2048];
+    streams[tid] = v;
+    saved[tid] = v;
+}
+
+// ---------- Fused DeltaNet recurrent step (IEEE safe-math for multi-step parity) ----------
+// paramsBuf layout: [0..32) a, [32..64) dt, [64..192) gamma, [192..32960) conv (4*8192).
+
+kernel void pmoe_delta_conv_norm(
+    device float *qkvzBuf [[buffer(0)]],
+    device float *stateBuf [[buffer(1)]],
+    device const float *paramsBuf [[buffer(2)]],
+    device float *replayQkv [[buffer(3)]],
+    constant DeltaStepParams &p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint sg = tid / 32;
+    uint lane = uint(simdLane);
+    if (sg >= 64) return;
+    uint base = sg * 128;
+    device float *qkv = qkvzBuf + p.qkvzOffset;
+    device float *hist = stateBuf + p.histOffset;
+    device const float *convW = paramsBuf + 192;
+    float v[4];
+    for (uint k = 0; k < 4; ++k) {
+        uint i = base + k * 32 + lane;
+        float raw = qkv[i];
+        if (p.saveReplay) {
+            replayQkv[p.replayOffset + i] = raw;
+        }
+        float h0 = hist[i];
+        float h1 = hist[8192 + i];
+        float h2 = hist[16384 + i];
+        float acc = h0 * convW[4 * i + 0]
+                  + h1 * convW[4 * i + 1]
+                  + h2 * convW[4 * i + 2]
+                  + raw * convW[4 * i + 3];
+        v[k] = quant_div(acc, 1.0f + precise::exp(-acc));
+        hist[i] = h1;
+        hist[8192 + i] = h2;
+        hist[16384 + i] = raw;
+    }
+    if (sg < 32) {
+        float sq = (v[0] * v[0] + v[1] * v[1]) + (v[2] * v[2] + v[3] * v[3]);
+        float sumSq = simd_sum(sq);
+        float s = quant_div(1.0f, precise::sqrt((sumSq + 1e-6f) * (1.0f / 128.0f)));
+        const float invSqrt128 = 0.08838834764831845f;
+        for (uint k = 0; k < 4; ++k) {
+            qkv[base + k * 32 + lane] = (v[k] * s) * invSqrt128;
+        }
+    } else {
+        for (uint k = 0; k < 4; ++k) {
+            qkv[base + k * 32 + lane] = v[k];
+        }
+    }
+}
+
+kernel void pmoe_delta_recur(
+    device const float *qkvzBuf [[buffer(0)]],
+    device const float *baBuf [[buffer(1)]],
+    device float *stateBuf [[buffer(2)]],
+    device const float *paramsBuf [[buffer(3)]],
+    device float *deltaMid [[buffer(4)]],
+    constant DeltaStepParams &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint sg = tid / 32;
+    uint lane = uint(simdLane);
+    if (sg >= 4096) return;
+    uint h = sg / 128;
+    uint j = sg % 128;
+    uint at = (h & 15u) * 128;
+    device const float *qkv = qkvzBuf + p.qkvzOffset;
+    device const float *ba = baBuf + p.baOffset;
+    float beta = quant_div(1.0f, 1.0f + precise::exp(-ba[h]));
+    float alpha = ba[h + 32] + paramsBuf[32 + h];
+    float sp = (alpha > 20.0f) ? alpha : precise::log(1.0f + precise::exp(alpha));
+    float decay = precise::exp(paramsBuf[h] * sp);
+    device float4 *rowPtr = (device float4 *)(stateBuf + p.stateOffset + (h * 128 + j) * 128);
+    float4 r4 = rowPtr[lane] * decay;
+    float4 k4 = ((device const float4 *)(qkv + 2048 + at))[lane];
+    float4 q4 = ((device const float4 *)(qkv + at))[lane];
+    float dk = simd_sum((r4.x * k4.x + r4.y * k4.y) + (r4.z * k4.z + r4.w * k4.w));
+    float d = beta * (qkv[4096 + h * 128 + j] - dk);
+    r4 = r4 + d * k4;
+    rowPtr[lane] = r4;
+    float dq = simd_sum((r4.x * q4.x + r4.y * q4.y) + (r4.z * q4.z + r4.w * q4.w));
+    if (lane == 0) {
+        deltaMid[h * 128 + j] = dq * 0.08838834764831845f;
+    }
+}
+
+kernel void pmoe_delta_norm_gate(
+    device const float *deltaMid [[buffer(0)]],
+    device const float *qkvzBuf [[buffer(1)]],
+    device const float *paramsBuf [[buffer(2)]],
+    device float *yOut [[buffer(3)]],
+    constant DeltaStepParams &p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint h = tid / 32;
+    uint lane = uint(simdLane);
+    if (h >= 32) return;
+    device const float *mid = deltaMid + h * 128;
+    device const float *z = qkvzBuf + p.qkvzOffset + 8192 + h * 128;
+    device const float *gamma = paramsBuf + 64;
+    device float *dst = yOut + p.yOffset + h * 128;
+    float v[4];
+    for (uint k = 0; k < 4; ++k) {
+        v[k] = mid[k * 32 + lane];
+    }
+    float sq = (v[0] * v[0] + v[1] * v[1]) + (v[2] * v[2] + v[3] * v[3]);
+    float invRms = quant_div(1.0f, precise::sqrt(simd_sum(sq) * (1.0f / 128.0f) + 1e-6f));
+    for (uint k = 0; k < 4; ++k) {
+        uint idx = k * 32 + lane;
+        dst[idx] = ((v[k] * invRms) * gamma[idx]) * quant_div(1.0f, 1.0f + precise::exp(-z[idx]));
+    }
 }
 
 // Fused Stage 5 + projection quantization: computes mixed[2048] from normBuf & gateBuf

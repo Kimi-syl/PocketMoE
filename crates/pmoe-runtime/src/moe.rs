@@ -358,6 +358,28 @@ fn fused_or_recover(
     })
 }
 
+pub(crate) enum ChainNext<'a> {
+    None,
+    Delta {
+        next_delta: pmoe_metal::DeltaLayer<'a>,
+        state: &'a mut pmoe_metal::FloatBuffer,
+        state_offset: usize,
+        hist_offset: usize,
+        routers: Vec<pmoe_metal::Projection<'a>>,
+        save_replay: bool,
+    },
+    Mixer {
+        next_mix: pmoe_metal::Mixer<'a>,
+        projections: Vec<pmoe_metal::Projection<'a>>,
+    },
+}
+
+pub(crate) enum ChainOutcome {
+    Plain(Vec<Vec<f32>>),
+    Delta(pmoe_metal::DeltaLayerResult),
+    Mixer(pmoe_metal::MixResult),
+}
+
 pub struct Moe {
     id: usize,
     router: Matrix,
@@ -617,20 +639,25 @@ impl Moe {
     /// Evaluate a verify batch of `B` tokens together: deduplicate active experts,
     /// enqueue all misses concurrently across the I/O pool, evaluate each unique
     /// expert once across its requesting tokens, and sum in deterministic order.
-    pub fn forward_batch_with_logits(
+    /// Optionally chains into the next layer's DeltaNet or QSA mixer in ONE Metal command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_batch_chained(
         &self,
         xs: &[Vec<f32>],
+        hs: &[Vec<f32>],
+        ffn_injects: &[Vec<f32>],
         ring: &mut Ring,
         next: Option<&Self>,
         precomputed: Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
+        chain: ChainNext<'_>,
         stats: &mut LayerMetrics,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<ChainOutcome> {
         let b = xs.len();
-        if b == 1 {
+        if b == 1 && matches!(chain, ChainNext::None) {
             let single = precomputed.map(|(mut c, n)| (c.remove(0), n.map(|mut v| v.remove(0))));
-            return Ok(vec![
+            return Ok(ChainOutcome::Plain(vec![
                 self.forward_with_logits(&xs[0], ring, next, single, stats)?,
-            ]);
+            ]));
         }
         ring.begin_layer(self.id);
         let (router_logits, next_router_logits) = if let Some(pair) = precomputed {
@@ -672,8 +699,9 @@ impl Moe {
                 .all(|t| pmoe_metal::supported(t.kind) && t.kind.block().0 >= 32);
         let total_pairs: usize = unique.iter().map(|(_, u)| u.len()).sum();
 
-        // Fused GPU fast path for batches up to 8 tokens (DFlash verify + prefill chunks):
-        // executes gate+up -> SwiGLU+quant -> down -> weighted reduction in one Metal command buffer.
+        // Fused GPU fast path for batches up to 8 tokens (direct decode + DFlash verify + prefill):
+        // executes gate+up -> SwiGLU+quant -> down -> weighted reduction (and optional next-layer
+        // DeltaNet or QSA input mixer) in one Metal command buffer.
         if use_metal
             && b <= 8
             && total_pairs <= 64
@@ -725,6 +753,92 @@ impl Moe {
             let [gate, up, down] = &self.weights;
             let up_off = gate.plane_size();
             let down_off = up_off + up.plane_size();
+
+            if fuse_shared && late.is_none() && !matches!(chain, ChainNext::None) {
+                let wait = std::time::Instant::now();
+                let guards = leases
+                    .iter()
+                    .map(|l| l.ready())
+                    .collect::<Result<Vec<_>>>()?;
+                let ready_us = wait.elapsed().as_micros() as u64;
+                let read_us: u64 = guards.iter().map(|g| g.1.as_micros() as u64).sum();
+                let mut tasks = Vec::with_capacity(total_pairs);
+                for (u_idx, (_, uses)) in unique.iter().enumerate() {
+                    for &(t, slot_pos) in uses {
+                        tasks.push(pmoe_metal::MoeExpertTask {
+                            buffer: guards[u_idx].buffer(),
+                            gate_offset: 0,
+                            up_offset: up_off,
+                            down_offset: down_off,
+                            gate_kind: gate.kind,
+                            up_kind: up.kind,
+                            down_kind: down.kind,
+                            token: t,
+                            weight: weights[t][slot_pos],
+                        });
+                    }
+                }
+                let spec = self.shared_spec(&alphas);
+                let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
+                let inj_refs: Vec<&[f32]> = ffn_injects.iter().map(Vec::as_slice).collect();
+                stats.ready_us += ready_us;
+                stats.read_us += read_us;
+                match chain {
+                    ChainNext::Delta {
+                        next_delta,
+                        state,
+                        state_offset,
+                        hist_offset,
+                        routers,
+                        save_replay,
+                    } => {
+                        if let Ok(res) = pmoe_metal::moe_and_delta(
+                            &refs,
+                            &tasks,
+                            Some(&spec),
+                            &inj_refs,
+                            &hs_refs,
+                            &next_delta,
+                            state,
+                            state_offset,
+                            hist_offset,
+                            &routers,
+                            true,
+                            save_replay,
+                        ) {
+                            return Ok(ChainOutcome::Delta(res));
+                        }
+                        return Ok(ChainOutcome::Plain(recover_moe(
+                            &refs,
+                            &tasks,
+                            Some(&spec),
+                        )?));
+                    }
+                    ChainNext::Mixer {
+                        next_mix,
+                        projections,
+                    } => {
+                        if let Ok(res) = pmoe_metal::moe_and_mixer(
+                            &refs,
+                            &tasks,
+                            Some(&spec),
+                            &inj_refs,
+                            &hs_refs,
+                            &next_mix,
+                            &projections,
+                            false,
+                        ) {
+                            return Ok(ChainOutcome::Mixer(res));
+                        }
+                        return Ok(ChainOutcome::Plain(recover_moe(
+                            &refs,
+                            &tasks,
+                            Some(&spec),
+                        )?));
+                    }
+                    ChainNext::None => unreachable!(),
+                }
+            }
 
             let run_gpu = || -> Result<(Vec<Vec<f32>>, u64, u64)> {
                 let wait = std::time::Instant::now();
@@ -811,7 +925,7 @@ impl Moe {
             };
             stats.ready_us += ready_us;
             stats.read_us += read_us;
-            return Ok(ys);
+            return Ok(ChainOutcome::Plain(ys));
         }
 
         let mut slot_outputs: Vec<[Option<Vec<f32>>; 8]> =
@@ -954,7 +1068,7 @@ impl Moe {
             }
             ys.push(y);
         }
-        Ok(ys)
+        Ok(ChainOutcome::Plain(ys))
     }
 }
 

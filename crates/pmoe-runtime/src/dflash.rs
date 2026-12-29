@@ -176,21 +176,6 @@ impl Block {
             context: VecDeque::new(),
         })
     }
-    fn kv_batch(&self, xs: &[Vec<f32>], pos: usize) -> Vec<Pair> {
-        let refs: Vec<_> = xs.iter().map(Vec::as_slice).collect();
-        let [keys, values] = Matrix::group([&self.k, &self.v], &refs);
-        keys.into_iter()
-            .zip(values)
-            .enumerate()
-            .map(|(i, (mut k, v))| {
-                for row in k.chunks_exact_mut(128) {
-                    norm(row, &self.k_gamma);
-                    rotate(row, pos + i, 128, 1e7);
-                }
-                Pair { k, v }
-            })
-            .collect()
-    }
     fn run(&self, h: &mut [Vec<f32>], pos: usize) {
         let mut x = h.to_vec();
         for row in &mut x {
@@ -448,12 +433,37 @@ impl Draft {
         for row in &mut encoded {
             norm(row, &self.enc_norm);
         }
-        for block in &mut self.blocks {
-            for pair in block.kv_batch(&encoded, self.pos) {
+        let refs: Vec<&[f32]> = encoded.iter().map(Vec::as_slice).collect();
+        let [k0, v0, k1, v1, k2, v2, k3, v3, k4, v4] = Matrix::group(
+            [
+                &self.blocks[0].k,
+                &self.blocks[0].v,
+                &self.blocks[1].k,
+                &self.blocks[1].v,
+                &self.blocks[2].k,
+                &self.blocks[2].v,
+                &self.blocks[3].k,
+                &self.blocks[3].v,
+                &self.blocks[4].k,
+                &self.blocks[4].v,
+            ],
+            &refs,
+        );
+        let pos = self.pos;
+        for (block, (keys, values)) in
+            self.blocks
+                .iter_mut()
+                .zip([(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)])
+        {
+            for (i, (mut k, v)) in keys.into_iter().zip(values).enumerate() {
+                for row in k.chunks_exact_mut(128) {
+                    norm(row, &block.k_gamma);
+                    rotate(row, pos + i, 128, 1e7);
+                }
                 if block.context.len() == SWA {
                     block.context.pop_front();
                 }
-                block.context.push_back(pair);
+                block.context.push_back(Pair { k, v });
             }
         }
         self.pos += features.len();

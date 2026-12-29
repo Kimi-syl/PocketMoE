@@ -1022,3 +1022,355 @@ fn fused_delta_layer_matches_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
+    use pmoe_metal::{
+        DeltaLayer, FloatBuffer, Mixer, MoeExpertTask, MoeSharedSpec, Projection, moe_and_delta,
+        moe_and_mixer,
+    };
+    activate()?;
+    let mut seed = 882211u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let mut matrix = |k: Kind, cols, rows| -> Result<Buffer> {
+        let mut b = Buffer::new(k.bytes(cols)? * rows)?;
+        fill_quant(&mut b, k, &mut byte);
+        Ok(b)
+    };
+    // Build 8 distinct experts (IQ2XXS gate/up, Q4K down) + shared expert (Q4K)
+    let gk = Kind::IQ2XXS;
+    let dk = Kind::Q4K;
+    let gb = gk.bytes(2048)? * 512;
+    let db = dk.bytes(512)? * 2048;
+    let mut experts = Vec::new();
+    for _ in 0..8 {
+        let mut buf = Buffer::new(2 * gb + db)?;
+        fill_quant(&mut buf[..gb], gk, &mut byte);
+        fill_quant(&mut buf[gb..2 * gb], gk, &mut byte);
+        fill_quant(&mut buf[2 * gb..], dk, &mut byte);
+        experts.push(buf);
+    }
+    let sh_g = matrix(Kind::Q4K, 2048, 512)?;
+    let sh_u = matrix(Kind::Q4K, 2048, 512)?;
+    let sh_d = matrix(Kind::Q4K, 512, 2048)?;
+    let attn_gamma = matrix(Kind::F32, 8192, 1)?;
+    let attn_down = matrix(Kind::Q8_0, 8192, 260)?;
+    let attn_up = matrix(Kind::Q4K, 256, 8192)?;
+    let ffn_gamma = matrix(Kind::F32, 8192, 1)?;
+    let ffn_down = matrix(Kind::Q8_0, 8192, 260)?;
+    let ffn_up = matrix(Kind::Q4K, 256, 8192)?;
+    let qkvz = matrix(Kind::Q4K, 2048, 12288)?;
+    let ba = matrix(Kind::Q8_0, 2048, 64)?;
+    let ssm_out = matrix(Kind::Q5K, 4096, 2048)?;
+    let router0 = matrix(Kind::F32, 2048, 256)?;
+    let router1 = matrix(Kind::F32, 2048, 256)?;
+    let qsa_q = matrix(Kind::Q4K, 2048, 8192)?;
+    let qsa_k = matrix(Kind::Q8_0, 2048, 512)?;
+    let qsa_v = matrix(Kind::Q5K, 2048, 512)?;
+    let qsa_ik = matrix(Kind::BF16, 2048, 128)?;
+
+    let mut packed_params = Vec::with_capacity(32960);
+    for _ in 0..32 {
+        packed_params.push(-0.05 - (byte() as f32 / 255.0) * 0.5);
+    }
+    for _ in 0..32 {
+        packed_params.push((byte() as f32 / 128.0) - 1.0);
+    }
+    for _ in 0..128 {
+        packed_params.push(0.5 + (byte() as f32 / 255.0));
+    }
+    for _ in 0..4 * 8192 {
+        packed_params.push((byte() as f32 / 128.0 - 1.0) * 0.25);
+    }
+    let params_buf = FloatBuffer::from_slice(&packed_params)?;
+
+    let attn_mix = Mixer {
+        gamma: &attn_gamma,
+        down_buf: &attn_down,
+        down_kind: Kind::Q8_0,
+        down_rows: 260,
+        up_buf: &attn_up,
+        up_kind: Kind::Q4K,
+    };
+    let delta_layer = DeltaLayer {
+        attn_mix: Mixer {
+            gamma: &attn_gamma,
+            down_buf: &attn_down,
+            down_kind: Kind::Q8_0,
+            down_rows: 260,
+            up_buf: &attn_up,
+            up_kind: Kind::Q4K,
+        },
+        qkvz: Projection {
+            buffer: &qkvz,
+            kind: Kind::Q4K,
+            rows: 12288,
+        },
+        ba: Projection {
+            buffer: &ba,
+            kind: Kind::Q8_0,
+            rows: 64,
+        },
+        params: &params_buf,
+        ssm_out: &ssm_out,
+        ssm_out_kind: Kind::Q5K,
+        ffn_mix: Mixer {
+            gamma: &ffn_gamma,
+            down_buf: &ffn_down,
+            down_kind: Kind::Q8_0,
+            down_rows: 260,
+            up_buf: &ffn_up,
+            up_kind: Kind::Q4K,
+        },
+    };
+    let routers = [
+        Projection {
+            buffer: &router0,
+            kind: Kind::F32,
+            rows: 256,
+        },
+        Projection {
+            buffer: &router1,
+            kind: Kind::F32,
+            rows: 256,
+        },
+    ];
+    let qsa_projs = [
+        Projection {
+            buffer: &qsa_q,
+            kind: Kind::Q4K,
+            rows: 8192,
+        },
+        Projection {
+            buffer: &qsa_k,
+            kind: Kind::Q8_0,
+            rows: 512,
+        },
+        Projection {
+            buffer: &qsa_v,
+            kind: Kind::Q5K,
+            rows: 512,
+        },
+        Projection {
+            buffer: &qsa_ik,
+            kind: Kind::BF16,
+            rows: 128,
+        },
+    ];
+
+    let moe_xs_v: Vec<Vec<f32>> = (0..3)
+        .map(|_| (0..2048).map(|_| byte() as f32 / 128.0 - 1.0).collect())
+        .collect();
+    let hs_v: Vec<Vec<f32>> = (0..3)
+        .map(|_| (0..8192).map(|_| byte() as f32 / 128.0 - 1.0).collect())
+        .collect();
+    let inj_v: Vec<Vec<f32>> = (0..3)
+        .map(|_| (0..4).map(|_| 0.5 + (byte() as f32 / 255.0)).collect())
+        .collect();
+    let init_state: Vec<f32> = (0..32 * 128 * 128 + 3 * 8192)
+        .map(|_| (byte() as f32 / 128.0 - 1.0) * 0.1)
+        .collect();
+
+    for n in [1usize, 3] {
+        let moe_xs: Vec<&[f32]> = moe_xs_v[..n].iter().map(Vec::as_slice).collect();
+        let hs: Vec<&[f32]> = hs_v[..n].iter().map(Vec::as_slice).collect();
+        let inj: Vec<&[f32]> = inj_v[..n].iter().map(Vec::as_slice).collect();
+        let alphas = vec![0.42f32; n];
+        let shared = MoeSharedSpec {
+            gate_buf: &sh_g,
+            up_buf: &sh_u,
+            down_buf: &sh_d,
+            gate_kind: Kind::Q4K,
+            up_kind: Kind::Q4K,
+            down_kind: Kind::Q4K,
+            alphas: &alphas,
+        };
+        let mut tasks = Vec::new();
+        for t in 0..n {
+            for e in 0..8 {
+                tasks.push(MoeExpertTask {
+                    buffer: &experts[e],
+                    gate_offset: 0,
+                    up_offset: gb,
+                    down_offset: 2 * gb,
+                    gate_kind: gk,
+                    up_kind: gk,
+                    down_kind: dk,
+                    token: t,
+                    weight: 0.125,
+                });
+            }
+        }
+
+        // 1) Reference: moe -> residual -> delta_layer.run
+        let moe_y = moe(&moe_xs, &tasks, Some(&shared))?;
+        let mut ref_post_hs = hs_v[..n].to_vec();
+        for t in 0..n {
+            for (stream, &g) in ref_post_hs[t].chunks_exact_mut(2048).zip(&inj_v[t]) {
+                for (v, &y) in stream.iter_mut().zip(&moe_y[t]) {
+                    *v += g * y;
+                }
+            }
+        }
+        let ref_post_refs: Vec<&[f32]> = ref_post_hs.iter().map(Vec::as_slice).collect();
+        let mut ref_state = FloatBuffer::from_slice(&init_state)?;
+        let ref_delta = delta_layer.run(
+            &ref_post_refs,
+            &mut ref_state,
+            0,
+            32 * 128 * 128,
+            &routers,
+            n > 1,
+        )?;
+
+        let mut chained_state = FloatBuffer::from_slice(&init_state)?;
+        let chained_delta = moe_and_delta(
+            &moe_xs,
+            &tasks,
+            Some(&shared),
+            &inj,
+            &hs,
+            &delta_layer,
+            &mut chained_state,
+            0,
+            32 * 128 * 128,
+            &routers,
+            true,
+            n > 1,
+        )?;
+        let chained_post = chained_delta.post_moe_hs.as_ref().unwrap();
+        for t in 0..n {
+            assert_close(
+                &format!("moe_delta post_hs n={n} t={t}"),
+                &ref_post_hs[t],
+                &chained_post[t],
+                1e-5,
+                0.999999,
+            );
+            assert_close(
+                &format!("moe_delta hs n={n} t={t}"),
+                &ref_delta.hs[t],
+                &chained_delta.hs[t],
+                1e-4,
+                0.999999,
+            );
+            assert_close(
+                &format!("moe_delta ffn_mixed n={n} t={t}"),
+                &ref_delta.ffn_mixed[t],
+                &chained_delta.ffn_mixed[t],
+                1e-4,
+                0.999999,
+            );
+            assert_close(
+                &format!("moe_delta router0 n={n} t={t}"),
+                &ref_delta.projected[0][t],
+                &chained_delta.projected[0][t],
+                1e-4,
+                0.999999,
+            );
+        }
+        assert_close(
+            &format!("moe_delta state n={n}"),
+            &ref_state,
+            &chained_state,
+            1e-4,
+            0.999999,
+        );
+
+        // 2) Reference: moe -> residual -> attn_mix.project (QSA)
+        let ref_qsa = attn_mix.project(&ref_post_refs, None, &qsa_projs)?;
+        let chained_qsa = moe_and_mixer(
+            &moe_xs,
+            &tasks,
+            Some(&shared),
+            &inj,
+            &hs,
+            &attn_mix,
+            &qsa_projs,
+            false,
+        )?;
+        let chained_qsa_hs = chained_qsa.residual.as_ref().unwrap();
+        for t in 0..n {
+            assert_close(
+                &format!("moe_mixer hs n={n} t={t}"),
+                &ref_post_hs[t],
+                &chained_qsa_hs[t],
+                1e-5,
+                0.999999,
+            );
+            assert_close(
+                &format!("moe_mixer mixed n={n} t={t}"),
+                &ref_qsa.mixed[t],
+                &chained_qsa.mixed[t],
+                1e-4,
+                0.999999,
+            );
+            for p in 0..qsa_projs.len() {
+                assert_close(
+                    &format!("moe_mixer proj {p} n={n} t={t}"),
+                    &ref_qsa.projected[p][t],
+                    &chained_qsa.projected[p][t],
+                    1e-4,
+                    0.999999,
+                );
+            }
+        }
+
+        // Timing comparison: 2 separate cmds (moe + delta) vs 1 chained cmd (moe_and_delta)
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            for mode in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                if mode == 0 {
+                    let y = moe(&moe_xs, &tasks, Some(&shared))?;
+                    let mut tmp = hs_v[..n].to_vec();
+                    for t in 0..n {
+                        for (stream, &g) in tmp[t].chunks_exact_mut(2048).zip(&inj_v[t]) {
+                            for (v, &yv) in stream.iter_mut().zip(&y[t]) {
+                                *v += g * yv;
+                            }
+                        }
+                    }
+                    let tr: Vec<&[f32]> = tmp.iter().map(Vec::as_slice).collect();
+                    std::hint::black_box(delta_layer.run(
+                        &tr,
+                        &mut ref_state,
+                        0,
+                        32 * 128 * 128,
+                        &routers,
+                        false,
+                    )?);
+                } else {
+                    std::hint::black_box(moe_and_delta(
+                        &moe_xs,
+                        &tasks,
+                        Some(&shared),
+                        &inj,
+                        &hs,
+                        &delta_layer,
+                        &mut chained_state,
+                        0,
+                        32 * 128 * 128,
+                        &routers,
+                        true,
+                        false,
+                    )?);
+                }
+                if round > 0 {
+                    samples[mode].push(start.elapsed().as_micros());
+                }
+            }
+        }
+        for s in &mut samples {
+            s.sort_unstable();
+        }
+        eprintln!(
+            "MoE+Delta n={n} median_us separate_2cmd={} chained_1cmd={}",
+            samples[0][4], samples[1][4]
+        );
+    }
+    Ok(())
+}

@@ -70,7 +70,7 @@ impl Matrix {
         if pmoe_metal::can_dispatch()
             && !xs.is_empty()
             && xs.len() <= 8
-            && N <= 4
+            && N * xs.len() <= 128
             && matrices.iter().all(|m| {
                 pmoe_metal::supported(m.shape.kind)
                     && m.shape.dims[0] <= 10240

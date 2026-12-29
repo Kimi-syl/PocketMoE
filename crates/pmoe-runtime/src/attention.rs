@@ -226,6 +226,33 @@ impl Qsa {
             });
         Ok(y)
     }
+    pub(crate) fn input_projections(&self) -> [pmoe_metal::Projection<'_>; 4] {
+        [
+            self.q.projection(),
+            self.k.projection(),
+            self.v.projection(),
+            self.ik.projection(),
+        ]
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_precomputed(
+        &self,
+        xs: &[Vec<f32>],
+        inject: Vec<Vec<f32>>,
+        qs: Vec<Vec<f32>>,
+        ks: Vec<Vec<f32>>,
+        vs: Vec<Vec<f32>>,
+        iks: Vec<Vec<f32>>,
+        seq: &mut Sequence,
+        slot: usize,
+        base_pos: usize,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, &Matrix)> {
+        let mut ys = Vec::with_capacity(xs.len());
+        for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
+            ys.push(self.attend_one(&xs[i], q, k, v, ik, seq, slot, base_pos + i)?);
+        }
+        Ok((ys, inject, &self.out))
+    }
     pub fn attend(
         &self,
         mixer: &crate::Mixer,
@@ -237,10 +264,6 @@ impl Qsa {
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, &Matrix)> {
         let (xs, inject, [qs, ks, vs, iks]) =
             mixer.inputs(hs, [&self.q, &self.k, &self.v, &self.ik], chained);
-        let mut ys = Vec::with_capacity(xs.len());
-        for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
-            ys.push(self.attend_one(&xs[i], q, k, v, ik, seq, slot, base_pos + i)?);
-        }
-        Ok((ys, inject, &self.out))
+        self.attend_precomputed(&xs, inject, qs, ks, vs, iks, seq, slot, base_pos)
     }
 }
