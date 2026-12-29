@@ -65,7 +65,42 @@ impl Lease {
 }
 type Job = (Key, Arc<Slot>);
 const GHOST_WINDOW: u64 = 64;
+// Score predictions only on the immediately following visit. A later cache
+// hit cannot have hidden the I/O for the intended decode step.
+#[derive(Default, Clone)]
+struct Lookahead {
+    queued: Vec<usize>,
+    active: Vec<usize>,
+    issued: usize,
+    useful: usize,
+    limit: Option<usize>,
+}
+impl Lookahead {
+    fn advance(&mut self) {
+        if self.issued >= 24 {
+            self.limit = if self.useful * 4 < self.issued {
+                Some(1)
+            } else if self.useful * 2 < self.issued {
+                Some(3)
+            } else {
+                None
+            };
+            self.issued = 0;
+            self.useful = 0;
+        }
+        std::mem::swap(&mut self.queued, &mut self.active);
+        self.queued.clear();
+        self.issued += self.active.len();
+    }
+    fn demand(&mut self, id: usize) {
+        if let Some(i) = self.active.iter().position(|&x| x == id) {
+            self.active.swap_remove(i);
+            self.useful += 1;
+        }
+    }
+}
 pub struct Ring {
+    lookahead: Vec<Lookahead>,
     sender: Option<mpsc::SyncSender<Job>>,
     workers: Vec<thread::JoinHandle<()>>,
     capacity: usize,
@@ -151,6 +186,7 @@ impl Ring {
             capacity,
             stride,
             entries: HashMap::new(),
+            lookahead: vec![Lookahead::default(); layers],
             layer_counts: vec![0; layers],
             layer_steps: vec![0; layers],
             ghost_step,
@@ -176,6 +212,7 @@ impl Ring {
         if layer >= self.layer_steps.len() {
             return;
         }
+        self.lookahead[layer].advance();
         let step = self.layer_steps[layer] + 1;
         self.layer_steps[layer] = step;
         if step.is_multiple_of(GHOST_WINDOW) {
@@ -197,7 +234,15 @@ impl Ring {
         if self.entries.contains_key(&key) {
             return Ok(false);
         }
-        Ok(self.schedule(key, true)?.is_some())
+        let state = self.lookahead.get(key.0).context("invalid layer")?;
+        if state.limit.is_some_and(|n| state.queued.len() >= n) {
+            return Ok(false);
+        }
+        if self.schedule(key, true)?.is_none() {
+            return Ok(false);
+        }
+        self.lookahead[key.0].queued.push(key.1);
+        Ok(true)
     }
     fn eviction_score(&self, key: Key, e: &Entry, quota: usize) -> u64 {
         if e.predicted {
@@ -252,6 +297,7 @@ impl Ring {
         ensure!(key.1 < p[0].planes(), "invalid expert");
         self.tick += 1;
         if !predict {
+            self.lookahead[key.0].demand(key.1);
             let step = self.layer_steps[key.0].max(1);
             self.ghost_step[key.0][key.1] = step;
             let h = &mut self.ghost_hits[key.0][key.1];
@@ -329,6 +375,27 @@ impl Drop for Ring {
 mod tests {
     use super::*;
     #[test]
+    fn lookahead_limits_waste_and_recovers() {
+        let mut state = Lookahead::default();
+        for _ in 0..3 {
+            state.queued.extend(0..8);
+            state.advance();
+            state.demand(0);
+            state.demand(0);
+        }
+        state.advance();
+        assert_eq!(state.limit, Some(1));
+        state.demand(1);
+        assert_eq!(state.useful, 0);
+        for _ in 0..24 {
+            state.queued.push(2);
+            state.advance();
+            state.demand(2);
+        }
+        state.advance();
+        assert_eq!(state.limit, None);
+    }
+    #[test]
     fn per_layer_eviction_prevents_loop_thrashing() {
         // Simulate 4 layers x 8 experts/step = 32 requests/step with capacity = 24
         // (6 slots/layer). Flat LRU would achieve 0% hits on repeated hot experts;
@@ -341,6 +408,7 @@ mod tests {
             capacity,
             stride: 64,
             entries: HashMap::new(),
+            lookahead: vec![Lookahead::default(); layers],
             layer_counts: vec![0; layers],
             layer_steps: vec![0; layers],
             ghost_step: vec![vec![0; 256]; layers],
