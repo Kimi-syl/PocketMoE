@@ -146,6 +146,76 @@ impl DerefMut for Buffer {
         }
     }
 }
+
+/// Zero-copy FP32 buffer backed by a page-aligned shared MTLBuffer when Metal
+/// is active, or a regular Vec<f32> on CPU-only builds.
+pub struct FloatBuffer {
+    inner: FloatAllocation,
+    len: usize,
+}
+enum FloatAllocation {
+    Host(Vec<f32>),
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    Shared(apple::Shared),
+}
+impl FloatBuffer {
+    pub fn zeros(len: usize) -> Result<Self> {
+        ensure!(len > 0 && len <= (1 << 28), "invalid float buffer length");
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        if active() {
+            let shared = apple::Shared::new(len * 4)?;
+            let mut buf = Self {
+                inner: FloatAllocation::Shared(shared),
+                len,
+            };
+            buf.fill(0.0);
+            return Ok(buf);
+        }
+        Ok(Self {
+            inner: FloatAllocation::Host(vec![0.0; len]),
+            len,
+        })
+    }
+    pub fn from_slice(src: &[f32]) -> Result<Self> {
+        let mut buf = Self::zeros(src.len())?;
+        buf.copy_from_slice(src);
+        Ok(buf)
+    }
+    pub fn is_shared(&self) -> bool {
+        match &self.inner {
+            FloatAllocation::Host(_) => false,
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            FloatAllocation::Shared(_) => true,
+        }
+    }
+}
+impl Clone for FloatBuffer {
+    fn clone(&self) -> Self {
+        Self::from_slice(self).unwrap_or_else(|_| Self {
+            inner: FloatAllocation::Host(self.to_vec()),
+            len: self.len,
+        })
+    }
+}
+impl Deref for FloatBuffer {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match &self.inner {
+            FloatAllocation::Host(v) => &v[..self.len],
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            FloatAllocation::Shared(v) => v.f32_slice(self.len),
+        }
+    }
+}
+impl DerefMut for FloatBuffer {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        match &mut self.inner {
+            FloatAllocation::Host(v) => &mut v[..self.len],
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            FloatAllocation::Shared(v) => v.f32_slice_mut(self.len),
+        }
+    }
+}
 pub struct Job<'a> {
     pub buffer: &'a Buffer,
     pub offset: usize,
@@ -464,5 +534,105 @@ impl Mixer<'_> {
         }
         #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
         anyhow::bail!("no Metal device")
+    }
+}
+
+/// Fused DeltaNet layer specification: executes attn_mix -> [qkvz, ba] ->
+/// DeltaNet recurrent state step (conv1d + qk norm + 32x128x128 recurrence +
+/// RMSNorm/SiLU gate) -> ssm_out -> residual -> ffn_mix -> routers in ONE
+/// Metal command buffer without CPU readbacks or intermediate waits.
+pub struct DeltaLayer<'a> {
+    pub attn_mix: Mixer<'a>,
+    pub qkvz: Projection<'a>,
+    pub ba: Projection<'a>,
+    pub params: &'a FloatBuffer,
+    pub ssm_out: &'a Buffer,
+    pub ssm_out_kind: Kind,
+    pub ffn_mix: Mixer<'a>,
+}
+
+pub struct DeltaLayerResult {
+    pub hs: Vec<Vec<f32>>,
+    pub ffn_mixed: Vec<Vec<f32>>,
+    pub ffn_inject: Vec<Vec<f32>>,
+    pub projected: Vec<Vec<Vec<f32>>>,
+    pub replay_qkv: Vec<Vec<f32>>,
+    pub replay_ba: Vec<Vec<f32>>,
+}
+
+impl DeltaLayer<'_> {
+    pub fn run(
+        &self,
+        xs: &[&[f32]],
+        state: &mut FloatBuffer,
+        state_offset: usize,
+        hist_offset: usize,
+        projections: &[Projection<'_>],
+        save_replay: bool,
+    ) -> Result<DeltaLayerResult> {
+        ensure!(
+            can_dispatch()
+                && !xs.is_empty()
+                && xs.len() <= 8
+                && xs.iter().all(|x| x.len() == 8192)
+                && state.is_shared()
+                && self.params.is_shared()
+                && self.params.len() == 32960
+                && state_offset + 32 * 128 * 128 <= state.len()
+                && hist_offset + 3 * 8192 <= state.len()
+                && self.attn_mix.down_kind == Kind::Q8_0
+                && self.attn_mix.down_rows == 260
+                && matches!(self.attn_mix.up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+                && self.ffn_mix.down_kind == Kind::Q8_0
+                && self.ffn_mix.down_rows == 260
+                && matches!(self.ffn_mix.up_kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+                && self.qkvz.rows == 12288
+                && matches!(self.qkvz.kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
+                && self.ba.rows == 64
+                && matches!(
+                    self.ba.kind,
+                    Kind::F32 | Kind::BF16 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K
+                )
+                && matches!(self.ssm_out_kind, Kind::Q4K | Kind::Q5K)
+                && self.ssm_out.len() >= self.ssm_out_kind.bytes(4096)? * 2048
+                && projections.len() <= 3,
+            "invalid Metal DeltaLayer dispatch"
+        );
+        for p in projections {
+            ensure!(
+                matches!(
+                    p.kind,
+                    Kind::F32 | Kind::BF16 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K
+                ) && (1..=2048).contains(&p.rows)
+                    && p.rows * p.kind.bytes(2048)? <= p.buffer.len(),
+                "invalid DeltaLayer projection"
+            );
+        }
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        {
+            measured(|| {
+                apple::dispatch_delta_layer(
+                    self,
+                    xs,
+                    state,
+                    state_offset,
+                    hist_offset,
+                    projections,
+                    save_replay,
+                )
+            })
+        }
+        #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+        {
+            let _ = (
+                xs,
+                state,
+                state_offset,
+                hist_offset,
+                projections,
+                save_replay,
+            );
+            anyhow::bail!("no Metal device")
+        }
     }
 }

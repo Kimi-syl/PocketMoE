@@ -24,6 +24,27 @@ struct Blend {
     uint32_t kind, stride;
     const float *inputs, *inject;
 };
+struct MixerSpec {
+    void *gammaHandle;
+    void *downHandle;
+    uint32_t downKind, downRows, downStride;
+    void *upHandle;
+    uint32_t upKind, upStride;
+};
+struct DeltaSpec {
+    MixerSpec attnMix;
+    void *qkvzHandle;
+    uint32_t qkvzKind, qkvzStride;
+    void *baHandle;
+    uint32_t baKind, baStride;
+    void *paramsHandle;
+    void *ssmOutHandle;
+    uint32_t ssmOutKind, ssmOutStride;
+    MixerSpec ffnMix;
+};
+struct DeltaStepParams {
+    uint32_t qkvzOffset, baOffset, yOffset, stateOffset, histOffset, saveReplay, replayOffset;
+};
 struct ExpertRun { uint64_t weight; uint32_t first, count; };
 static_assert(sizeof(ExpertRun) == 16 && 768 + 64 * sizeof(ExpertRun) <= 4096);
 struct RoutedParams { uint32_t kind, rows, cols, stride, offset, upOffset, blockBytes; };
@@ -72,10 +93,12 @@ id<MTLComputePipelineState> psoIQ2S_1, psoIQ2S_n;
 id<MTLComputePipelineState> psoRouted;
 id<MTLComputePipelineState> psoSwiGlu, psoReduce, psoQuant, psoResidual;
 id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine, psoMixCombineQuant;
+id<MTLComputePipelineState> psoDeltaConv, psoDeltaRecur, psoDeltaGate;
 
 id<MTLBuffer> grids, activation, scales, output;
 id<MTLBuffer> moeGate, moeUp, moeMidQ, moeMidD, moeDown;
 id<MTLBuffer> mixIn, mixNorm, moeMeta;
+id<MTLBuffer> deltaQkvz, deltaBa, deltaMid, deltaInject, deltaReplayQkv;
 std::mutex lock;
 // Each synchronous call reports on the submitting thread, including Rayon workers.
 thread_local char lastError[512] = {};
@@ -244,6 +267,9 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoMixSilu   = makePso(lib, @"pmoe_mixer_silu_quant");
         psoMixCombine = makePso(lib, @"pmoe_mixer_combine");
         psoMixCombineQuant = makePso(lib, @"pmoe_mixer_combine_quant");
+        psoDeltaConv = makePso(lib, @"pmoe_delta_conv_norm");
+        psoDeltaRecur = makePso(lib, @"pmoe_delta_recur");
+        psoDeltaGate = makePso(lib, @"pmoe_delta_norm_gate");
         if (!psoF32_1row || !psoF32_1 || !psoF32_n ||
             !psoBF16_1row || !psoBF16_1 || !psoBF16_n ||
             !psoQ8_1row || !psoQ8_1 || !psoQ8_n ||
@@ -251,7 +277,8 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
             !psoIQ1M_1 || !psoIQ1M_n || !psoIQ1S_1 || !psoIQ1S_n ||
             !psoIQ2XXS_1 || !psoIQ2XXS_n || !psoIQ2XS_1 || !psoIQ2XS_n || !psoIQ2S_1 || !psoIQ2S_n ||
             !psoQuant || !psoResidual || !psoSwiGlu || !psoReduce ||
-            !psoMixNorm || !psoMixSilu || !psoMixCombine || !psoMixCombineQuant) {
+            !psoMixNorm || !psoMixSilu || !psoMixCombine || !psoMixCombineQuant ||
+            !psoDeltaConv || !psoDeltaRecur || !psoDeltaGate) {
             return false;
         }
         queue = [device newCommandQueue];
@@ -267,9 +294,15 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         mixIn      = [device newBufferWithLength:8 * 8192 * sizeof(float) options:MTLResourceStorageModeShared];
         mixNorm    = [device newBufferWithLength:8 * 8192 * sizeof(float) options:MTLResourceStorageModePrivate];
         moeMeta    = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        deltaQkvz  = [device newBufferWithLength:8 * 12288 * sizeof(float) options:MTLResourceStorageModePrivate];
+        deltaBa    = [device newBufferWithLength:8 * 64 * sizeof(float) options:MTLResourceStorageModeShared];
+        deltaMid   = [device newBufferWithLength:4096 * sizeof(float) options:MTLResourceStorageModePrivate];
+        deltaInject = [device newBufferWithLength:8 * 4 * sizeof(float) options:MTLResourceStorageModePrivate];
+        deltaReplayQkv = [device newBufferWithLength:8 * 8192 * sizeof(float) options:MTLResourceStorageModeShared];
         return queue && grids && activation && scales && output &&
                moeGate && moeUp && moeMidQ && moeMidD && moeDown &&
-               mixIn && mixNorm && moeMeta;
+               mixIn && mixNorm && moeMeta &&
+               deltaQkvz && deltaBa && deltaMid && deltaInject && deltaReplayQkv;
     }
 }
 
@@ -745,6 +778,235 @@ extern "C" bool pm_gpu_mixer(
         for (size_t i = 0; i < count; ++i) {
             std::memcpy(projections[i].result, (char *)output.contents + offsets[i],
                         tokenCount * projections[i].rows * sizeof(float));
+        }
+        return true;
+    }
+}
+
+extern "C" bool pm_gpu_delta_layer(
+    const DeltaSpec *spec,
+    void *stateHandle, uint32_t stateOffset, uint32_t histOffset,
+    const Projection *projections, size_t count,
+    float *xIn, size_t tokenCount,
+    float *mixedOut, float *injectOut,
+    float *replayQkvOut, float *replayBaOut,
+    uint64_t *ns)
+{
+    @autoreleasepool {
+        lastError[0] = 0;
+        std::lock_guard<std::mutex> guard(lock);
+        if (!spec || !tokenCount || tokenCount > 8 || count > 3) return false;
+        const size_t injectByteOffset = tokenCount * 2048 * sizeof(float);
+        size_t cursor = injectByteOffset + 256;
+        size_t offsets[3] = {};
+        bool ffnNeed32 = false, ffnNeed256 = false;
+        for (size_t i = 0; i < count; ++i) {
+            const Projection &p = projections[i];
+            id<MTLBuffer> weight = (__bridge id<MTLBuffer>)p.handle;
+            if (!p.rows || !p.result || size_t(p.rows) * p.stride > weight.length) return false;
+            offsets[i] = cursor;
+            cursor += align256(tokenCount * size_t(p.rows) * sizeof(float));
+            if (cursor > output.length) return false;
+            ffnNeed32 |= p.kind == 8;
+            ffnNeed256 |= p.kind == 12 || p.kind == 13;
+        }
+        std::memcpy(mixIn.contents, xIn, tokenCount * 8192 * sizeof(float));
+
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder =
+            [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!encoder) return false;
+
+        constexpr size_t q32 = 8 * 2048, d32 = 8 * 8 * sizeof(float);
+        const uint32_t qStep = 8192;
+        const uint32_t dStepFloats = 256;
+        const uint32_t zStride = uint32_t(align256(260 * sizeof(float)) / sizeof(float)); // 320
+
+        auto encodeMixer = [&](const MixerSpec &m, id<MTLBuffer> injBuf, size_t injOff,
+                               bool need256, bool need32) {
+            id<MTLBuffer> gammaBuf = (__bridge id<MTLBuffer>)m.gammaHandle;
+            id<MTLBuffer> downBuf = (__bridge id<MTLBuffer>)m.downHandle;
+            id<MTLBuffer> upBuf = (__bridge id<MTLBuffer>)m.upHandle;
+            MixerNormParams np = { uint32_t(tokenCount), qStep, dStepFloats };
+            [encoder setComputePipelineState:psoMixNorm];
+            [encoder setBuffer:mixIn offset:0 atIndex:0];
+            [encoder setBuffer:gammaBuf offset:0 atIndex:1];
+            [encoder setBuffer:mixNorm offset:0 atIndex:2];
+            [encoder setBuffer:activation offset:0 atIndex:3];
+            [encoder setBuffer:scales offset:0 atIndex:4];
+            [encoder setBytes:&np length:sizeof(np) atIndex:5];
+            [encoder dispatchThreads:MTLSizeMake(tokenCount * 4 * 32, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            for (size_t t = 0; t < tokenCount; t += 4) {
+                Params pd = { m.downKind, m.downRows, 8192, m.downStride, 0,
+                              uint32_t(std::min<size_t>(4, tokenCount - t)),
+                              qStep, dStepFloats, zStride };
+                encodeProjection(encoder, downBuf,
+                    activation, t * qStep,
+                    scales, t * dStepFloats * sizeof(float),
+                    moeGate, t * zStride * sizeof(float), pd);
+            }
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            MixerSiluParams sp = { uint32_t(tokenCount), zStride, 256, 64,
+                                   (m.upKind == 8) ? 1u : 0u, 1u };
+            [encoder setComputePipelineState:psoMixSilu];
+            [encoder setBuffer:moeGate offset:0 atIndex:0];
+            [encoder setBuffer:moeMidQ offset:0 atIndex:1];
+            [encoder setBuffer:moeMidD offset:0 atIndex:2];
+            [encoder setBuffer:injBuf offset:injOff atIndex:3];
+            [encoder setBytes:&sp length:sizeof(sp) atIndex:4];
+            [encoder dispatchThreads:MTLSizeMake(tokenCount * 32, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            for (size_t t = 0; t < tokenCount; t += 4) {
+                Params pu = { m.upKind, 8192, 256, m.upStride, 0,
+                              uint32_t(std::min<size_t>(4, tokenCount - t)),
+                              256, 64, 8192 };
+                encodeProjection(encoder, upBuf,
+                    moeMidQ, t * 256,
+                    moeMidD, t * 256,
+                    moeDown, t * 8192 * sizeof(float), pu);
+            }
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            MixerCombineParams cp = { uint32_t(tokenCount), 8192,
+                                      need256 ? 1u : 0u, need32 ? 1u : 0u };
+            [encoder setComputePipelineState:psoMixCombineQuant];
+            [encoder setBuffer:mixNorm offset:0 atIndex:0];
+            [encoder setBuffer:moeDown offset:0 atIndex:1];
+            [encoder setBuffer:output offset:0 atIndex:2];
+            [encoder setBuffer:activation offset:0 atIndex:3];
+            [encoder setBuffer:scales offset:0 atIndex:4];
+            [encoder setBuffer:activation offset:q32 atIndex:5];
+            [encoder setBuffer:scales offset:d32 atIndex:6];
+            [encoder setBytes:&cp length:sizeof(cp) atIndex:7];
+            [encoder dispatchThreads:MTLSizeMake(tokenCount * 8 * 32, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+
+        // Stage A: attn_mix -> deltaInject + quantized mixed.
+        bool attnNeed32 = (spec->qkvzKind == 8) || (spec->baKind == 8);
+        bool attnNeed256 = (spec->qkvzKind == 12 || spec->qkvzKind == 13) ||
+                           (spec->baKind == 12 || spec->baKind == 13);
+        encodeMixer(spec->attnMix, deltaInject, 0, attnNeed256, attnNeed32);
+
+        // Stage B: concurrent [qkvz (12288), ba (64)] projections.
+        auto encodeMixedProj = [&](void *handle, uint32_t kind, uint32_t rows, uint32_t stride,
+                                   id<MTLBuffer> dstBuf, size_t dstOff) {
+            id<MTLBuffer> w = (__bridge id<MTLBuffer>)handle;
+            const bool raw = (kind == 0 || kind == 30);
+            const bool small = (kind == 8);
+            const uint32_t dStep = raw ? 0 : (small ? 64 : 8);
+            for (size_t t = 0; t < tokenCount; t += 4) {
+                Params pp = { kind, rows, 2048, stride, 0,
+                              uint32_t(std::min<size_t>(4, tokenCount - t)),
+                              2048, dStep, rows };
+                encodeProjection(encoder, w, raw ? output : activation,
+                    (small ? q32 : 0) + t * 2048 * (raw ? sizeof(float) : 1),
+                    scales, (small ? d32 : 0) + t * dStep * sizeof(float),
+                    dstBuf, dstOff + t * rows * sizeof(float), pp);
+            }
+        };
+        encodeMixedProj(spec->qkvzHandle, spec->qkvzKind, 12288, spec->qkvzStride, deltaQkvz, 0);
+        encodeMixedProj(spec->baHandle, spec->baKind, 64, spec->baStride, deltaBa, 0);
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Stage C: DeltaNet recurrent state step on GPU (updates stateBuf in-place).
+        id<MTLBuffer> stateBuf = (__bridge id<MTLBuffer>)stateHandle;
+        id<MTLBuffer> paramsBuf = (__bridge id<MTLBuffer>)spec->paramsHandle;
+        const bool wantReplay = (replayQkvOut != nullptr && replayBaOut != nullptr);
+        for (size_t t = 0; t < tokenCount; ++t) {
+            DeltaStepParams dp = {
+                uint32_t(t * 12288), uint32_t(t * 64), uint32_t(t * 4096),
+                stateOffset, histOffset,
+                (wantReplay && t + 1 < tokenCount) ? 1u : 0u,
+                uint32_t(t * 8192)
+            };
+            [encoder setComputePipelineState:psoDeltaConv];
+            [encoder setBuffer:deltaQkvz offset:0 atIndex:0];
+            [encoder setBuffer:stateBuf offset:0 atIndex:1];
+            [encoder setBuffer:paramsBuf offset:0 atIndex:2];
+            [encoder setBuffer:deltaReplayQkv offset:0 atIndex:3];
+            [encoder setBytes:&dp length:sizeof(dp) atIndex:4];
+            [encoder dispatchThreads:MTLSizeMake(64 * 32, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            [encoder setComputePipelineState:psoDeltaRecur];
+            [encoder setBuffer:deltaQkvz offset:0 atIndex:0];
+            [encoder setBuffer:deltaBa offset:0 atIndex:1];
+            [encoder setBuffer:stateBuf offset:0 atIndex:2];
+            [encoder setBuffer:paramsBuf offset:0 atIndex:3];
+            [encoder setBuffer:deltaMid offset:0 atIndex:4];
+            [encoder setBytes:&dp length:sizeof(dp) atIndex:5];
+            [encoder dispatchThreads:MTLSizeMake(4096 * 32, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            [encoder setComputePipelineState:psoDeltaGate];
+            [encoder setBuffer:deltaMid offset:0 atIndex:0];
+            [encoder setBuffer:deltaQkvz offset:0 atIndex:1];
+            [encoder setBuffer:paramsBuf offset:0 atIndex:2];
+            [encoder setBuffer:output offset:0 atIndex:3];
+            [encoder setBytes:&dp length:sizeof(dp) atIndex:4];
+            [encoder dispatchThreads:MTLSizeMake(32 * 32, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+
+        // Stage D: quantize y[4096] -> ssm_out (4096 -> 2048) -> residual inject into mixIn.
+        uint32_t block256 = 256;
+        [encoder setComputePipelineState:psoQuant];
+        [encoder setBuffer:output offset:0 atIndex:0];
+        [encoder setBuffer:activation offset:0 atIndex:1];
+        [encoder setBuffer:scales offset:0 atIndex:2];
+        [encoder setBytes:&block256 length:sizeof(block256) atIndex:3];
+        [encoder dispatchThreads:MTLSizeMake(tokenCount * 16 * 32, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        id<MTLBuffer> ssmOutBuf = (__bridge id<MTLBuffer>)spec->ssmOutHandle;
+        for (size_t t = 0; t < tokenCount; t += 4) {
+            Params p = { spec->ssmOutKind, 2048, 4096, spec->ssmOutStride, 0,
+                         uint32_t(std::min<size_t>(4, tokenCount - t)), 4096, 16, 2048 };
+            encodeProjection(encoder, ssmOutBuf, activation, t * 4096,
+                             scales, t * 16 * sizeof(float),
+                             moeDown, t * 2048 * sizeof(float), p);
+        }
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [encoder setComputePipelineState:psoResidual];
+        [encoder setBuffer:mixIn offset:0 atIndex:0];
+        [encoder setBuffer:moeDown offset:0 atIndex:1];
+        [encoder setBuffer:deltaInject offset:0 atIndex:2];
+        [encoder dispatchThreads:MTLSizeMake(tokenCount * 8192, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Stage E: ffn_mix -> concurrent routers/shared_gate.
+        encodeMixer(spec->ffnMix, output, injectByteOffset, ffnNeed256, ffnNeed32);
+        for (size_t i = 0; i < count; ++i) {
+            const Projection &proj = projections[i];
+            encodeMixedProj(proj.handle, proj.kind, proj.rows, proj.stride, output, offsets[i]);
+        }
+
+        [encoder endEncoding];
+        if (!finish(command, "delta_layer", ns)) return false;
+        std::memcpy(xIn, mixIn.contents, tokenCount * 8192 * sizeof(float));
+        std::memcpy(mixedOut, output.contents, injectByteOffset);
+        std::memcpy(injectOut, (char *)output.contents + injectByteOffset, tokenCount * 4 * sizeof(float));
+        for (size_t i = 0; i < count; ++i) {
+            std::memcpy(projections[i].result, (char *)output.contents + offsets[i],
+                        tokenCount * projections[i].rows * sizeof(float));
+        }
+        if (wantReplay && tokenCount > 1) {
+            std::memcpy(replayQkvOut, deltaReplayQkv.contents, (tokenCount - 1) * 8192 * sizeof(float));
+            std::memcpy(replayBaOut, deltaBa.contents, (tokenCount - 1) * 64 * sizeof(float));
         }
         return true;
     }

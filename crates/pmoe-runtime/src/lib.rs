@@ -229,24 +229,50 @@ impl Model {
                         trace.as_deref_mut().map(|tr| &mut tr.ple),
                     );
                 }
-                let (ys, inject, output) = match &l.attn {
-                    Attention::Delta(d) => {
-                        let slot = i - i / 4;
-                        let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
-                        d.attend(&l.attn_mix, &hs, seq, slot, rep, chained)
-                    }
-                    Attention::Sparse(a) => {
-                        a.attend(&l.attn_mix, &hs, seq, i / 4, base_pos, chained)?
-                    }
-                };
                 let next = if prefetch {
                     layers.get(i + 1).map(|l| &l.moe)
                 } else {
                     None
                 };
-                let (ffn_inputs, ffn_injects, pre_logits) = l
-                    .ffn_mix
-                    .after_attention(&mut hs, output, &ys, &inject, &l.moe, next, chained);
+                let (ffn_inputs, ffn_injects, pre_logits) = match &l.attn {
+                    Attention::Delta(d) if chained => {
+                        let slot = i - i / 4;
+                        let gpu_res = d.forward_layer_gpu(
+                            &l.attn_mix,
+                            &l.ffn_mix,
+                            &mut hs,
+                            seq,
+                            slot,
+                            &l.moe,
+                            next,
+                            trace.as_deref_mut().map(|tr| &mut tr.delta[slot]),
+                        );
+                        if let Some(res) = gpu_res {
+                            res
+                        } else {
+                            let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
+                            let (ys, inject, output) =
+                                d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
+                            l.ffn_mix.after_attention(
+                                &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                            )
+                        }
+                    }
+                    Attention::Delta(d) => {
+                        let slot = i - i / 4;
+                        let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
+                        let (ys, inject, output) =
+                            d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
+                        l.ffn_mix
+                            .after_attention(&mut hs, output, &ys, &inject, &l.moe, next, chained)
+                    }
+                    Attention::Sparse(a) => {
+                        let (ys, inject, output) =
+                            a.attend(&l.attn_mix, &hs, seq, i / 4, base_pos, chained)?;
+                        l.ffn_mix
+                            .after_attention(&mut hs, output, &ys, &inject, &l.moe, next, chained)
+                    }
+                };
                 metrics.attention_us = start.elapsed().as_micros() as u64;
                 let expert_start = Instant::now();
                 let moe_ys = l.moe.forward_batch_with_logits(

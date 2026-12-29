@@ -21,7 +21,7 @@ pub struct Sequence {
     tokens: Vec<u32>,
     pages: Vec<Arc<Vec<u8>>>,
     dirty: Vec<bool>,
-    state: Vec<f32>,
+    state: pmoe_metal::FloatBuffer,
     hashes: Vec<[u8; 32]>,
     pub next_greedy: Option<u32>,
 }
@@ -36,7 +36,7 @@ impl Sequence {
             tokens: vec![],
             pages: vec![],
             dirty: vec![],
-            state: vec![0.; STATE],
+            state: pmoe_metal::FloatBuffer::zeros(STATE)?,
             hashes: vec![],
             next_greedy: None,
         })
@@ -130,6 +130,14 @@ impl Sequence {
         assert!(i < 30);
         let at = i * (DELTA + CONV);
         self.state[at..at + DELTA + CONV].split_at_mut(DELTA)
+    }
+    pub fn delta_offsets(i: usize) -> (usize, usize) {
+        assert!(i < 30);
+        let at = i * (DELTA + CONV);
+        (at, at + DELTA)
+    }
+    pub fn state_buffer(&mut self) -> &mut pmoe_metal::FloatBuffer {
+        &mut self.state
     }
     pub fn ple(&mut self) -> &mut [f32] {
         &mut self.state[STATE - PLE..]

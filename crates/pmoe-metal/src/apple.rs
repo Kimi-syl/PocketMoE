@@ -71,6 +71,32 @@ struct RawBlend {
     inputs: *const f32,
     inject: *const f32,
 }
+#[repr(C)]
+struct RawMixerSpec {
+    gamma_handle: *mut c_void,
+    down_handle: *mut c_void,
+    down_kind: u32,
+    down_rows: u32,
+    down_stride: u32,
+    up_handle: *mut c_void,
+    up_kind: u32,
+    up_stride: u32,
+}
+#[repr(C)]
+struct RawDeltaSpec {
+    attn_mix: RawMixerSpec,
+    qkvz_handle: *mut c_void,
+    qkvz_kind: u32,
+    qkvz_stride: u32,
+    ba_handle: *mut c_void,
+    ba_kind: u32,
+    ba_stride: u32,
+    params_handle: *mut c_void,
+    ssm_out_handle: *mut c_void,
+    ssm_out_kind: u32,
+    ssm_out_stride: u32,
+    ffn_mix: RawMixerSpec,
+}
 unsafe extern "C" {
     fn pm_gpu_error() -> *const std::ffi::c_char;
     fn pm_gpu_init(grids: *const i8, len: usize) -> bool;
@@ -106,6 +132,21 @@ unsafe extern "C" {
         token_count: usize,
         mixed_out: *mut f32,
         inject_out: *mut f32,
+        time: *mut u64,
+    ) -> bool;
+    fn pm_gpu_delta_layer(
+        spec: *const RawDeltaSpec,
+        state_handle: *mut c_void,
+        state_offset: u32,
+        hist_offset: u32,
+        projections: *const RawProjection,
+        count: usize,
+        x_in: *mut f32,
+        token_count: usize,
+        mixed_out: *mut f32,
+        inject_out: *mut f32,
+        replay_qkv_out: *mut f32,
+        replay_ba_out: *mut f32,
         time: *mut u64,
     ) -> bool;
 }
@@ -161,6 +202,16 @@ impl Shared {
         // SAFETY: the exclusive borrow precludes outstanding CPU or GPU readers.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
     }
+    pub(super) fn f32_slice(&self, len: usize) -> &[f32] {
+        assert!(len * 4 <= self.capacity);
+        // SAFETY: Metal shared buffers are page-aligned (>= 4096 B).
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<f32>(), len) }
+    }
+    pub(super) fn f32_slice_mut(&mut self, len: usize) -> &mut [f32] {
+        assert!(len * 4 <= self.capacity);
+        // SAFETY: Metal shared buffers are page-aligned and exclusively borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<f32>(), len) }
+    }
 }
 impl Drop for Shared {
     fn drop(&mut self) {
@@ -171,6 +222,12 @@ impl Drop for Shared {
 fn shared_handle(buf: &Buffer) -> Result<*mut c_void> {
     let Allocation::Shared(shared) = &buf.inner else {
         anyhow::bail!("buffer created before Metal activation")
+    };
+    Ok(shared.handle.as_ptr())
+}
+fn float_handle(buf: &FloatBuffer) -> Result<*mut c_void> {
+    let FloatAllocation::Shared(shared) = &buf.inner else {
+        anyhow::bail!("float buffer created before Metal activation")
     };
     Ok(shared.handle.as_ptr())
 }
@@ -437,5 +494,119 @@ pub(super) fn dispatch_mixer(
             .map(|(v, p)| split(v, p.rows))
             .collect(),
         residual: blend.map(|_| split(input, 8192)),
+    })
+}
+
+pub(super) fn dispatch_delta_layer(
+    layer: &DeltaLayer<'_>,
+    xs: &[&[f32]],
+    state: &mut FloatBuffer,
+    state_offset: usize,
+    hist_offset: usize,
+    projections: &[Projection<'_>],
+    save_replay: bool,
+) -> Result<DeltaLayerResult> {
+    let n = xs.len();
+    let mut input = xs.concat();
+    let mut mixed = vec![0f32; n * 2048];
+    let mut inject = vec![0f32; n * 4];
+    let mut outputs: Vec<_> = projections.iter().map(|p| vec![0f32; n * p.rows]).collect();
+    let raw: Vec<_> = projections
+        .iter()
+        .zip(&mut outputs)
+        .map(|(p, v)| -> Result<_> {
+            Ok(RawProjection {
+                handle: shared_handle(p.buffer)?,
+                kind: p.kind as u32,
+                rows: p.rows.try_into()?,
+                stride: p.kind.bytes(2048)?.try_into()?,
+                result: v.as_mut_ptr(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let make_mix = |m: &Mixer<'_>| -> Result<RawMixerSpec> {
+        Ok(RawMixerSpec {
+            gamma_handle: shared_handle(m.gamma)?,
+            down_handle: shared_handle(m.down_buf)?,
+            down_kind: m.down_kind as u32,
+            down_rows: m.down_rows as u32,
+            down_stride: m.down_kind.bytes(8192)?.try_into()?,
+            up_handle: shared_handle(m.up_buf)?,
+            up_kind: m.up_kind as u32,
+            up_stride: m.up_kind.bytes(256)?.try_into()?,
+        })
+    };
+    let spec = RawDeltaSpec {
+        attn_mix: make_mix(&layer.attn_mix)?,
+        qkvz_handle: shared_handle(layer.qkvz.buffer)?,
+        qkvz_kind: layer.qkvz.kind as u32,
+        qkvz_stride: layer.qkvz.kind.bytes(2048)?.try_into()?,
+        ba_handle: shared_handle(layer.ba.buffer)?,
+        ba_kind: layer.ba.kind as u32,
+        ba_stride: layer.ba.kind.bytes(2048)?.try_into()?,
+        params_handle: float_handle(layer.params)?,
+        ssm_out_handle: shared_handle(layer.ssm_out)?,
+        ssm_out_kind: layer.ssm_out_kind as u32,
+        ssm_out_stride: layer.ssm_out_kind.bytes(4096)?.try_into()?,
+        ffn_mix: make_mix(&layer.ffn_mix)?,
+    };
+    let save_count = if save_replay { n.saturating_sub(1) } else { 0 };
+    let mut replay_qkv = vec![0f32; save_count * 8192];
+    let mut replay_ba = vec![0f32; save_count * 64];
+    let mut ns = 0u64;
+    ensure!(
+        unsafe {
+            pm_gpu_delta_layer(
+                &spec,
+                float_handle(state)?,
+                state_offset.try_into()?,
+                hist_offset.try_into()?,
+                raw.as_ptr(),
+                raw.len(),
+                input.as_mut_ptr(),
+                n,
+                mixed.as_mut_ptr(),
+                inject.as_mut_ptr(),
+                if save_count > 0 {
+                    replay_qkv.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if save_count > 0 {
+                    replay_ba.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                &mut ns,
+            )
+        },
+        "Metal fused DeltaNet layer failed: {}",
+        command_error()
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    let split = |mut flat: Vec<f32>, cols: usize| -> Vec<Vec<f32>> {
+        if flat.is_empty() {
+            return vec![];
+        }
+        let count = flat.len() / cols;
+        if count == 1 {
+            return vec![flat];
+        }
+        let last = flat.split_off((count - 1) * cols);
+        let mut rows: Vec<_> = flat.chunks_exact(cols).map(<[f32]>::to_vec).collect();
+        rows.push(last);
+        rows
+    };
+    Ok(DeltaLayerResult {
+        hs: split(input, 8192),
+        ffn_mixed: split(mixed, 2048),
+        ffn_inject: split(inject, 4),
+        projected: outputs
+            .into_iter()
+            .zip(projections)
+            .map(|(v, p)| split(v, p.rows))
+            .collect(),
+        replay_qkv: split(replay_qkv, 8192),
+        replay_ba: split(replay_ba, 64),
     })
 }

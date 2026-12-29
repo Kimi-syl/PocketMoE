@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 pmoe-quant.workspace = true
+pmoe-metal.workspace = true
 blake3.workspace = true
 tempfile.workspace = true
 

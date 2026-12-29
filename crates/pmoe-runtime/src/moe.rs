@@ -42,7 +42,7 @@ impl Mixer {
             && self.down.shape.kind == Kind::Q8_0
             && matches!(self.up.shape.kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
     }
-    fn metal(&self) -> Option<pmoe_metal::Mixer<'_>> {
+    pub(crate) fn metal(&self) -> Option<pmoe_metal::Mixer<'_>> {
         self.can_fuse_gpu().then(|| pmoe_metal::Mixer {
             gamma: self.gamma_gpu.as_ref().unwrap(),
             down_buf: &self.down.data,
@@ -397,6 +397,9 @@ impl Moe {
         let (up, down) = rest.split_at(u.plane_size());
         let hidden = swiglu(projection(g, gate, x), projection(u, up, x));
         projection(d, down, &hidden)
+    }
+    pub(crate) fn router_projection(&self) -> pmoe_metal::Projection<'_> {
+        self.router.projection()
     }
     fn can_fuse_shared(&self) -> bool {
         self.shared

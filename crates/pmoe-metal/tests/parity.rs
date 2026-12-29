@@ -720,3 +720,305 @@ fn chained_attention_matches_separate_commands() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fused_delta_layer_matches_cpu() -> Result<()> {
+    use pmoe_metal::{Blend, DeltaLayer, FloatBuffer, Mixer, Projection};
+    activate()?;
+    let mut seed = 551199u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let mut matrix = |k: Kind, cols, rows| -> Result<Buffer> {
+        let mut b = Buffer::new(k.bytes(cols)? * rows)?;
+        fill_quant(&mut b, k, &mut byte);
+        Ok(b)
+    };
+    let attn_gamma = matrix(Kind::F32, 8192, 1)?;
+    let attn_down = matrix(Kind::Q8_0, 8192, 260)?;
+    let attn_up = matrix(Kind::Q4K, 256, 8192)?;
+    let ffn_gamma = matrix(Kind::F32, 8192, 1)?;
+    let ffn_down = matrix(Kind::Q8_0, 8192, 260)?;
+    let ffn_up = matrix(Kind::Q4K, 256, 8192)?;
+    let qkvz = matrix(Kind::Q4K, 2048, 12288)?;
+    let ba = matrix(Kind::Q8_0, 2048, 64)?;
+    let ssm_out = matrix(Kind::Q5K, 4096, 2048)?;
+    let router0 = matrix(Kind::F32, 2048, 256)?;
+    let router1 = matrix(Kind::F32, 2048, 256)?;
+
+    let a_vec: Vec<f32> = (0..32)
+        .map(|_| -0.05 - (byte() as f32 / 255.0) * 0.5)
+        .collect();
+    let dt_vec: Vec<f32> = (0..32).map(|_| (byte() as f32 / 128.0) - 1.0).collect();
+    let gamma_vec: Vec<f32> = (0..128).map(|_| 0.5 + (byte() as f32 / 255.0)).collect();
+    let conv_vec: Vec<f32> = (0..4 * 8192)
+        .map(|_| (byte() as f32 / 128.0 - 1.0) * 0.25)
+        .collect();
+    let mut packed_params = Vec::with_capacity(32960);
+    packed_params.extend_from_slice(&a_vec);
+    packed_params.extend_from_slice(&dt_vec);
+    packed_params.extend_from_slice(&gamma_vec);
+    packed_params.extend_from_slice(&conv_vec);
+    let params_buf = FloatBuffer::from_slice(&packed_params)?;
+
+    let attn_mix = Mixer {
+        gamma: &attn_gamma,
+        down_buf: &attn_down,
+        down_kind: Kind::Q8_0,
+        down_rows: 260,
+        up_buf: &attn_up,
+        up_kind: Kind::Q4K,
+    };
+    let ffn_mix = Mixer {
+        gamma: &ffn_gamma,
+        down_buf: &ffn_down,
+        down_kind: Kind::Q8_0,
+        down_rows: 260,
+        up_buf: &ffn_up,
+        up_kind: Kind::Q4K,
+    };
+    let delta_layer = DeltaLayer {
+        attn_mix: Mixer {
+            gamma: &attn_gamma,
+            down_buf: &attn_down,
+            down_kind: Kind::Q8_0,
+            down_rows: 260,
+            up_buf: &attn_up,
+            up_kind: Kind::Q4K,
+        },
+        qkvz: Projection {
+            buffer: &qkvz,
+            kind: Kind::Q4K,
+            rows: 12288,
+        },
+        ba: Projection {
+            buffer: &ba,
+            kind: Kind::Q8_0,
+            rows: 64,
+        },
+        params: &params_buf,
+        ssm_out: &ssm_out,
+        ssm_out_kind: Kind::Q5K,
+        ffn_mix: Mixer {
+            gamma: &ffn_gamma,
+            down_buf: &ffn_down,
+            down_kind: Kind::Q8_0,
+            down_rows: 260,
+            up_buf: &ffn_up,
+            up_kind: Kind::Q4K,
+        },
+    };
+    let routers = [
+        Projection {
+            buffer: &router0,
+            kind: Kind::F32,
+            rows: 256,
+        },
+        Projection {
+            buffer: &router1,
+            kind: Kind::F32,
+            rows: 256,
+        },
+    ];
+    let silu = |x: f32| x / (1.0 + (-x).exp());
+    let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let streams: Vec<Vec<f32>> = (0..4)
+        .map(|_| (0..8192).map(|_| byte() as f32 / 128.0 - 1.0).collect())
+        .collect();
+    let init_state: Vec<f32> = (0..32 * 128 * 128 + 3 * 8192)
+        .map(|_| (byte() as f32 / 128.0 - 1.0) * 0.1)
+        .collect();
+
+    for n in [1usize, 3] {
+        let xs: Vec<&[f32]> = streams[..n].iter().map(Vec::as_slice).collect();
+        let mut gpu_state = FloatBuffer::from_slice(&init_state)?;
+        let gpu_res = delta_layer.run(&xs, &mut gpu_state, 0, 32 * 128 * 128, &routers, n > 1)?;
+
+        // Reference: separate Metal mixer/projections + CPU Delta::step_state.
+        let mut cpu_state = init_state.clone();
+        let attn_projs = [
+            Projection {
+                buffer: &qkvz,
+                kind: Kind::Q4K,
+                rows: 12288,
+            },
+            Projection {
+                buffer: &ba,
+                kind: Kind::Q8_0,
+                rows: 64,
+            },
+        ];
+        let step1 = attn_mix.project(&xs, None, &attn_projs)?;
+        let mut ys = Vec::with_capacity(n);
+        let mut ref_replay_qkv = Vec::new();
+        for t in 0..n {
+            let mut z = step1.projected[0][t].clone();
+            let ba_row = &step1.projected[1][t];
+            let (qkv, z_gate) = z.split_at_mut(8192);
+            if t + 1 < n {
+                ref_replay_qkv.push(qkv.to_vec());
+            }
+            let (state, hist) = cpu_state.split_at_mut(32 * 128 * 128);
+            for i in 0..8192 {
+                let raw = qkv[i];
+                let mut val = 0.0f32;
+                for j in 0..3 {
+                    val += hist[j * 8192 + i] * conv_vec[4 * i + j];
+                }
+                qkv[i] = silu(val + raw * conv_vec[4 * i + 3]);
+                hist[i] = raw;
+            }
+            hist.rotate_left(8192);
+            let (qk, v) = qkv.split_at_mut(4096);
+            for h in qk.chunks_exact_mut(128) {
+                let s = ((h.iter().map(|a| (a * a) as f64).sum::<f64>() as f32 + 1e-6) / 128.0)
+                    .sqrt()
+                    .recip();
+                h.iter_mut()
+                    .for_each(|x| *x = (*x * s) * 128f32.sqrt().recip());
+            }
+            let (q, k) = qk.split_at(2048);
+            let mut out = vec![0.0f32; 4096];
+            let inv_sqrt_128 = 128f32.sqrt().recip();
+            for h in 0..32 {
+                let at = (h % 16) * 128;
+                let (qh, kh) = (&q[at..at + 128], &k[at..at + 128]);
+                let beta = sigmoid(ba_row[h]);
+                let alpha = ba_row[h + 32] + dt_vec[h];
+                let sp = if alpha > 20.0 {
+                    alpha
+                } else {
+                    alpha.exp().ln_1p()
+                };
+                let decay = (a_vec[h] * sp).exp();
+                let s_head = &mut state[h * 16384..(h + 1) * 16384];
+                let o_head = &mut out[h * 128..(h + 1) * 128];
+                for j in 0..128 {
+                    let row = &mut s_head[j * 128..(j + 1) * 128];
+                    let mut dk = 0.0f32;
+                    for c in 0..128 {
+                        row[c] *= decay;
+                        dk += row[c] * kh[c];
+                    }
+                    let d = beta * (v[h * 128 + j] - dk);
+                    let mut dq = 0.0f32;
+                    for c in 0..128 {
+                        row[c] += d * kh[c];
+                        dq += row[c] * qh[c];
+                    }
+                    o_head[j] = dq * inv_sqrt_128;
+                }
+                let sq: f32 = o_head.iter().map(|x| x * x).sum();
+                let scale = (sq / 128.0 + 1e-6).sqrt().recip();
+                for j in 0..128 {
+                    o_head[j] = (o_head[j] * scale) * gamma_vec[j] * sigmoid(z_gate[h * 128 + j]);
+                }
+            }
+            ys.push(out);
+        }
+        let y_refs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
+        let inj_refs: Vec<&[f32]> = step1.inject.iter().map(Vec::as_slice).collect();
+        let blend = Blend {
+            weight: &ssm_out,
+            kind: Kind::Q5K,
+            inputs: &y_refs,
+            inject: &inj_refs,
+        };
+        let step2 = ffn_mix.project(&xs, Some(&blend), &routers)?;
+        let ref_hs = step2.residual.unwrap();
+        for t in 0..n {
+            assert_close(
+                &format!("delta hs n={n} t={t}"),
+                &ref_hs[t],
+                &gpu_res.hs[t],
+                5e-3,
+                0.99999,
+            );
+            assert_close(
+                &format!("delta ffn_mixed n={n} t={t}"),
+                &step2.mixed[t],
+                &gpu_res.ffn_mixed[t],
+                5e-3,
+                0.99999,
+            );
+            assert_close(
+                &format!("delta router0 n={n} t={t}"),
+                &step2.projected[0][t],
+                &gpu_res.projected[0][t],
+                5e-3,
+                0.99999,
+            );
+            assert_close(
+                &format!("delta router1 n={n} t={t}"),
+                &step2.projected[1][t],
+                &gpu_res.projected[1][t],
+                5e-3,
+                0.99999,
+            );
+        }
+        assert_close(
+            &format!("delta state n={n}"),
+            &cpu_state,
+            &gpu_state,
+            5e-3,
+            0.99999,
+        );
+        if n > 1 {
+            for t in 0..n - 1 {
+                assert_close(
+                    "delta replay qkv",
+                    &ref_replay_qkv[t],
+                    &gpu_res.replay_qkv[t],
+                    1e-5,
+                    0.999999,
+                );
+                assert_close(
+                    "delta replay ba",
+                    &step1.projected[1][t],
+                    &gpu_res.replay_ba[t],
+                    1e-5,
+                    0.999999,
+                );
+            }
+        }
+        // Timing comparison on Apple GPU: 1 fused GPU DeltaNet layer vs 2 Metal commands (without CPU Delta!).
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            for mode in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                if mode == 0 {
+                    let s1 = attn_mix.project(&xs, None, &attn_projs)?;
+                    let inj_r: Vec<&[f32]> = s1.inject.iter().map(Vec::as_slice).collect();
+                    let bl = Blend {
+                        weight: &ssm_out,
+                        kind: Kind::Q5K,
+                        inputs: &y_refs,
+                        inject: &inj_r,
+                    };
+                    std::hint::black_box(ffn_mix.project(&xs, Some(&bl), &routers)?);
+                } else {
+                    std::hint::black_box(delta_layer.run(
+                        &xs,
+                        &mut gpu_state,
+                        0,
+                        32 * 128 * 128,
+                        &routers,
+                        false,
+                    )?);
+                }
+                if round > 0 {
+                    samples[mode].push(start.elapsed().as_micros());
+                }
+            }
+        }
+        for s in &mut samples {
+            s.sort_unstable();
+        }
+        eprintln!(
+            "Delta full layer n={n} median_us two_cmd_no_cpu_delta={} fused_1cmd_with_gpu_delta={}",
+            samples[0][4], samples[1][4]
+        );
+    }
+    Ok(())
+}

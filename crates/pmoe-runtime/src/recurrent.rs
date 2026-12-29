@@ -17,18 +17,30 @@ pub struct Delta {
     dt: Vec<f32>,
     conv: Vec<f32>,
     gamma: Vec<f32>,
+    params_gpu: pmoe_metal::FloatBuffer,
 }
 impl Delta {
     pub fn load(m: &Archive, i: usize) -> Result<Self> {
         let path = |s: &str| format!("blk.{i}.{s}");
+        let a = vector(m, &path("ssm_a"), 32)?;
+        let dt = vector(m, &path("ssm_dt.bias"), 32)?;
+        let conv = vector(m, &path("ssm_conv1d.weight"), 4 * 8192)?;
+        let gamma = vector(m, &path("ssm_norm.weight"), 128)?;
+        let mut packed = Vec::with_capacity(32960);
+        packed.extend_from_slice(&a);
+        packed.extend_from_slice(&dt);
+        packed.extend_from_slice(&gamma);
+        packed.extend_from_slice(&conv);
+        let params_gpu = pmoe_metal::FloatBuffer::from_slice(&packed)?;
         Ok(Self {
             qkvz: Matrix::load(m, &path("attn_qkv_gate.weight"), 2048, 12288)?,
             ba: Matrix::load(m, &path("ssm_beta_alpha.weight"), 2048, 64)?,
             output: Matrix::load(m, &path("ssm_out.weight"), 4096, 2048)?,
-            a: vector(m, &path("ssm_a"), 32)?,
-            dt: vector(m, &path("ssm_dt.bias"), 32)?,
-            conv: vector(m, &path("ssm_conv1d.weight"), 4 * 8192)?,
-            gamma: vector(m, &path("ssm_norm.weight"), 128)?,
+            a,
+            dt,
+            conv,
+            gamma,
+            params_gpu,
         })
     }
     fn step_state(
@@ -103,6 +115,76 @@ impl Delta {
                 }
             });
         result
+    }
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_layer_gpu(
+        &self,
+        attn_mix: &crate::Mixer,
+        ffn_mix: &crate::Mixer,
+        hs: &mut [Vec<f32>],
+        seq: &mut Sequence,
+        slot: usize,
+        cur: &crate::Moe,
+        next: Option<&crate::Moe>,
+        replays: Option<&mut Vec<DeltaReplay>>,
+    ) -> Option<(
+        Vec<Vec<f32>>,
+        Vec<Vec<f32>>,
+        Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
+    )> {
+        if hs.len() > 8 || !self.params_gpu.is_shared() || !seq.state_buffer().is_shared() {
+            return None;
+        }
+        let attn_gpu = attn_mix.metal()?;
+        let ffn_gpu = ffn_mix.metal()?;
+        let layer = pmoe_metal::DeltaLayer {
+            attn_mix: attn_gpu,
+            qkvz: self.qkvz.projection(),
+            ba: self.ba.projection(),
+            params: &self.params_gpu,
+            ssm_out: &self.output.data,
+            ssm_out_kind: self.output.shape.kind,
+            ffn_mix: ffn_gpu,
+        };
+        let routers: Vec<_> = std::iter::once(cur)
+            .chain(next)
+            .map(crate::Moe::router_projection)
+            .collect();
+        let (state_offset, hist_offset) = Sequence::delta_offsets(slot);
+        let refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
+        let save_replay = replays.is_some();
+        let result = layer
+            .run(
+                &refs,
+                seq.state_buffer(),
+                state_offset,
+                hist_offset,
+                &routers,
+                save_replay,
+            )
+            .ok()?;
+        for (dst, src) in hs.iter_mut().zip(result.hs) {
+            *dst = src;
+        }
+        if let Some(rep) = replays {
+            let save = hs.len().saturating_sub(1);
+            if rep.len() < save {
+                rep.resize_with(save, DeltaReplay::default);
+            }
+            for (dst, (qkv, ba)) in rep
+                .iter_mut()
+                .zip(result.replay_qkv.into_iter().zip(result.replay_ba))
+            {
+                dst.qkv = qkv;
+                dst.ba = ba;
+            }
+        }
+        let mut scores = result.projected.into_iter();
+        Some((
+            result.ffn_mixed,
+            result.ffn_inject,
+            Some((scores.next().unwrap(), scores.next())),
+        ))
     }
     pub fn attend(
         &self,
