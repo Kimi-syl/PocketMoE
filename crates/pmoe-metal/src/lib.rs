@@ -234,10 +234,12 @@ pub fn moe(
     tasks: &[MoeExpertTask<'_>],
     shared: Option<&MoeSharedSpec<'_>>,
 ) -> Result<Vec<Vec<f32>>> {
-    moe_with_grouping(xs, tasks, shared, true)
+    // The tier-2 indirect kernel needs more work per row on the Apple runner.
+    // Use the specialized pipelines by default and keep grouping for A/B tests.
+    moe_with_grouping(xs, tasks, shared, false)
 }
 
-/// Disable grouping for the separate-dispatch parity and timing reference.
+/// Explicitly select tier-2 grouping for parity and timing comparisons.
 pub fn moe_with_grouping(
     xs: &[&[f32]],
     tasks: &[MoeExpertTask<'_>],
