@@ -24,6 +24,9 @@ struct Blend {
     uint32_t kind, stride;
     const float *inputs, *inject;
 };
+struct ExpertRun { uint64_t weight; uint32_t first, count; };
+static_assert(sizeof(ExpertRun) == 16 && 768 + 64 * sizeof(ExpertRun) <= 4096);
+struct RoutedParams { uint32_t kind, rows, cols, stride, offset, upOffset, blockBytes; };
 struct MoeTask {
     void *handle;
     uint32_t gateOffset, upOffset, downOffset;
@@ -64,6 +67,7 @@ id<MTLComputePipelineState> psoQ5K_1, psoQ5K_n;
 id<MTLComputePipelineState> psoIQ1M_1, psoIQ1M_n;
 id<MTLComputePipelineState> psoIQ2XXS_1, psoIQ2XXS_n;
 id<MTLComputePipelineState> psoIQ2Other;
+id<MTLComputePipelineState> psoRouted;
 id<MTLComputePipelineState> psoSwiGlu, psoReduce, psoQuant, psoResidual;
 id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine;
 
@@ -200,6 +204,9 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoIQ2XXS_1  = makePso(lib, @"pmoe_iq2xxs_1");
         psoIQ2XXS_n  = makePso(lib, @"pmoe_iq2xxs_n");
         psoIQ2Other  = makePso(lib, @"pmoe_iq2_other");
+        if (device.argumentBuffersSupport == MTLArgumentBuffersTier2) {
+            psoRouted = makePso(lib, @"pmoe_routed");
+        }
         psoQuant     = makePso(lib, @"pmoe_project_quant");
         psoResidual  = makePso(lib, @"pmoe_residual");
         psoSwiGlu    = makePso(lib, @"pmoe_swiglu_quant");
@@ -309,7 +316,7 @@ extern "C" bool pm_gpu_moe(
     uint32_t inCols, uint32_t hiddenRows, uint32_t outRows,
     const MoeTokenIn *tokensIn, size_t tokenCount,
     const MoeTask *tasks, size_t taskCount,
-    const MoeShared *shared,
+    const MoeShared *shared, bool allowGrouped,
     float *out, uint64_t *ns)
 {
     @autoreleasepool {
@@ -362,8 +369,58 @@ extern "C" bool pm_gpu_moe(
         const size_t hiddenBytes = size_t(hiddenRows) * sizeof(float);
         const size_t downBytes = size_t(outRows) * sizeof(float);
 
-        // Stage 1: gate and up projections for all routed experts (run concurrently).
-        for (size_t i = 0; i < taskCount; ) {
+        // Group only identical layouts. The standard path supports mixed
+        // formats and devices without tier-2 argument buffers.
+        const MoeTask &layout = tasks[0];
+        bool grouped = allowGrouped && psoRouted &&
+            (layout.gateKind == 16 || layout.gateKind == 29) &&
+            layout.gateKind == layout.upKind &&
+            (layout.downKind == 16 || layout.downKind == 17 || layout.downKind == 22);
+        auto *runs = reinterpret_cast<ExpertRun *>((char *)moeMeta.contents + 768);
+        __unsafe_unretained id<MTLResource> resources[64];
+        size_t runCount = 0, resourceCount = 0;
+        for (size_t i = 0; grouped && i < taskCount; ++i) {
+            const MoeTask &t = tasks[i];
+            if (t.gateKind != layout.gateKind || t.upKind != layout.upKind ||
+                t.downKind != layout.downKind || t.gateOffset != layout.gateOffset ||
+                t.upOffset != layout.upOffset || t.downOffset != layout.downOffset) {
+                grouped = false;
+                break;
+            }
+            bool repeated = i && t.handle == tasks[i - 1].handle;
+            if (repeated && runs[runCount - 1].count < 4) {
+                ++runs[runCount - 1].count;
+                continue;
+            }
+            id<MTLBuffer> w = (__bridge id<MTLBuffer>)t.handle;
+            if (w.gpuAddress == 0) { grouped = false; break; }
+            runs[runCount++] = {w.gpuAddress, uint32_t(i), 1};
+            if (!repeated) resources[resourceCount++] = w;
+        }
+        auto encodeRouted = [&](bool down) {
+            uint32_t kind = down ? layout.downKind : layout.gateKind;
+            uint32_t cols = down ? hiddenRows : inCols;
+            uint32_t stride = down ? layout.downStride : layout.gateStride;
+            RoutedParams params = {kind, down ? outRows : hiddenRows, cols, stride,
+                down ? layout.downOffset : layout.gateOffset, layout.upOffset, stride / (cols / 256)};
+            [encoder setComputePipelineState:psoRouted];
+            [encoder setBuffer:moeMeta offset:768 atIndex:0];
+            [encoder setBuffer:(down ? moeMidQ : activation) offset:0 atIndex:1];
+            [encoder setBuffer:(down ? moeMidD : scales) offset:0 atIndex:2];
+            [encoder setBuffer:(down ? moeDown : moeGate) offset:0 atIndex:3];
+            [encoder setBuffer:grids offset:0 atIndex:4];
+            [encoder setBytes:&params length:sizeof(params) atIndex:5];
+            [encoder setBuffer:moeUp offset:0 atIndex:6];
+            size_t rows = down ? outRows : 2 * hiddenRows;
+            [encoder dispatchThreads:MTLSizeMake(rows * 32, runCount, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+        if (grouped) {
+            // Indirect buffers remain pinned by the Rust leases until finish().
+            [encoder useResources:resources count:resourceCount usage:MTLResourceUsageRead];
+            encodeRouted(false);
+        }
+        for (size_t i = 0; !grouped && i < taskCount; ) {
             const MoeTask &first = tasks[i];
             size_t run = 1;
             while (run < 4 && i + run < taskCount) {
@@ -426,8 +483,9 @@ extern "C" bool pm_gpu_moe(
 
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Stage 3: down projections reading directly from moeMidQ / moeMidD (run concurrently).
-        for (size_t i = 0; i < taskCount; ) {
+        // Stage 3: down projections reading directly from moeMidQ / moeMidD.
+        if (grouped) encodeRouted(true);
+        for (size_t i = 0; !grouped && i < taskCount; ) {
             const MoeTask &first = tasks[i];
             size_t run = 1;
             while (run < 4 && i + run < taskCount) {

@@ -669,6 +669,28 @@ kernel void pmoe_iq2xxs_n(
 
 // ---------- IQ2_XS (kind == 17) & IQ2_S (kind == 22) ----------
 
+inline void iq2_other_weights(device const uchar *b, constant char *table, uint kind,
+                              uint lane, thread int4 &t0, thread int4 &t1, thread int &mult) {
+    uint code, mask, group;
+    if (kind == 17) {
+        uint data = word16(b + 2 + 2 * lane);
+        code = 256 + (data & 511);
+        mask = data >> 9;
+        mask |= (popcount(mask) & 1) << 7;
+        group = (uint(b[66 + lane / 4]) >> (4 * ((lane / 2) & 1))) & 15;
+    } else {
+        uint hi = (uint(b[66 + lane / 4]) >> (2 * (lane & 3))) & 3;
+        code = 768 + hi * 256 + uint(b[2 + lane]);
+        mask = b[34 + lane];
+        group = (uint(b[74 + lane / 4]) >> (4 * ((lane / 2) & 1))) & 15;
+    }
+    constant char4 *tv = (constant char4 *)(table + code * 8);
+    int4 r0 = int4(tv[0]), r1 = int4(tv[1]);
+    t0 = select(r0, -r0, bool4((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0));
+    t1 = select(r1, -r1, bool4((mask & 16) != 0, (mask & 32) != 0, (mask & 64) != 0, (mask & 128) != 0));
+    mult = int(1 + 2 * group);
+}
+
 kernel void pmoe_iq2_other(
     device const uchar *weights [[buffer(0)]],
     device const char *activation [[buffer(1)]],
@@ -687,24 +709,9 @@ kernel void pmoe_iq2_other(
     uint blocks = p.cols / 256;
     for (uint i = 0; i < blocks; ++i) {
         device const uchar *b = base + i * length;
-        uint code, mask, group;
-        if (p.kind == 17) {
-            uint data = word16(b + 2 + 2 * lane);
-            code = 256 + (data & 511);
-            mask = data >> 9;
-            mask |= (popcount(mask) & 1) << 7;
-            group = (uint(b[66 + lane / 4]) >> (4 * ((lane / 2) & 1))) & 15;
-        } else {
-            uint hi = (uint(b[66 + lane / 4]) >> (2 * (lane & 3))) & 3;
-            code = 768 + hi * 256 + uint(b[2 + lane]);
-            mask = b[34 + lane];
-            group = (uint(b[74 + lane / 4]) >> (4 * ((lane / 2) & 1))) & 15;
-        }
-        constant char4 *tv = (constant char4 *)(table + code * 8);
-        int4 r0 = int4(tv[0]), r1 = int4(tv[1]);
-        int4 t0 = select(r0, -r0, bool4((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0));
-        int4 t1 = select(r1, -r1, bool4((mask & 16) != 0, (mask & 32) != 0, (mask & 64) != 0, (mask & 128) != 0));
-        int mult = int(1 + 2 * group);
+        int4 t0, t1;
+        int mult;
+        iq2_other_weights(b, table, p.kind, lane, t0, t1, mult);
         int4 z = 0;
         device const char *xbase = activation + 256 * i + lane * 8;
         for (uint t = 0; t < p.tokens; ++t) {
@@ -721,6 +728,65 @@ kernel void pmoe_iq2_other(
 }
 
 // ---------- Fused MoE helpers ----------
+
+// Metal 3 tier-2 argument buffer. A single grid spans every routed expert,
+// with up to four tokens per shared weight row. Inputs are already contiguous
+// by expert; the first slot also determines the output and scale offsets.
+struct ExpertRun {
+    device const uchar *weight;
+    uint first, count;
+};
+struct RoutedParams {
+    uint kind, rows, cols, stride, offset, upOffset, blockBytes;
+};
+kernel void pmoe_routed(
+    device const ExpertRun *runs [[buffer(0)]],
+    device const char *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant char *table [[buffer(4)]],
+    constant RoutedParams &p [[buffer(5)]],
+    device float *up [[buffer(6)]],
+    uint2 tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    const uint lane = uint(simdLane);
+    const uint line = tid.x / 32;
+    const bool isUp = line >= p.rows;
+    const uint row = isUp ? line - p.rows : line;
+    const uint first = runs[tid.y].first;
+    const uint count = runs[tid.y].count;
+    device const uchar *base = runs[tid.y].weight +
+        (isUp ? p.upOffset : p.offset) + row * p.stride;
+    float4 total = 0;
+    for (uint i = 0; i < p.cols / 256; ++i) {
+        device const uchar *b = base + i * p.blockBytes;
+        int4 w0, w1;
+        int mult;
+        if (p.kind == 16) iq2xxs_weights(b, table, lane, w0, w1, mult);
+        else if (p.kind != 29) iq2_other_weights(b, table, p.kind, lane, w0, w1, mult);
+        int4 z = 0;
+        for (uint t = 0; t < count; ++t) {
+            device const char4 *x = (device const char4 *)(activation + (first+t)*p.cols + i*256 + 8*lane);
+            int4 x0 = int4(x[0]), x1 = int4(x[1]);
+            z[t] = p.kind == 29 ? iq1m_lane(b, table, lane, x0, x1, sum8(x0,x1))
+                                : dot_char4x2(w0,w1,x0,x1) * mult;
+        }
+        int4 sum = simd_sum(z);
+        float scale = (p.kind == 29 ? iq1m_scale(b) : scale16(b)) * 0.125f;
+        for (uint t = 0; t < count; ++t) {
+            total[t] = fma(scale * scales[(first+t)*64 + i], float(sum[t]), total[t]);
+        }
+    }
+    if (lane == 0) {
+        for (uint t = 0; t < count; ++t) {
+            uint idx = (first+t)*p.rows + row;
+            if (isUp) up[idx] = total[t];
+            else out[idx] = total[t];
+        }
+    }
+}
+
 
 kernel void pmoe_swiglu_quant(
     device const float *gateBuf [[buffer(0)]],

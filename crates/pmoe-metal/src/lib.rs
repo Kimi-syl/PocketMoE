@@ -234,6 +234,16 @@ pub fn moe(
     tasks: &[MoeExpertTask<'_>],
     shared: Option<&MoeSharedSpec<'_>>,
 ) -> Result<Vec<Vec<f32>>> {
+    moe_with_grouping(xs, tasks, shared, true)
+}
+
+/// Disable grouping for the separate-dispatch parity and timing reference.
+pub fn moe_with_grouping(
+    xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    grouped: bool,
+) -> Result<Vec<Vec<f32>>> {
     ensure!(
         active() && !xs.is_empty() && xs.len() <= 8 && !tasks.is_empty() && tasks.len() <= 64,
         "invalid Metal MoE dispatch"
@@ -295,11 +305,11 @@ pub fn moe(
     }
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        measured(|| apple::dispatch_moe(xs, tasks, shared))
+        measured(|| apple::dispatch_moe(xs, tasks, shared, grouped))
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     {
-        let _ = (xs, tasks, shared);
+        let _ = (xs, tasks, shared, grouped);
         anyhow::bail!("no Metal device")
     }
 }

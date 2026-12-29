@@ -86,6 +86,7 @@ unsafe extern "C" {
         tasks: *const RawMoeTask,
         task_count: usize,
         shared: *const RawMoeShared,
+        grouped: bool,
         out: *mut f32,
         time: *mut u64,
     ) -> bool;
@@ -238,6 +239,7 @@ pub(super) fn dispatch_moe(
     xs: &[&[f32]],
     tasks: &[MoeExpertTask<'_>],
     shared: Option<&MoeSharedSpec<'_>>,
+    grouped: bool,
 ) -> Result<Vec<Vec<f32>>> {
     let routed_kind = tasks[0].gate_kind;
     let routed_inputs: Vec<_> = xs.iter().map(|x| Input::new(routed_kind, x)).collect();
@@ -330,6 +332,7 @@ pub(super) fn dispatch_moe(
                 raw_shared
                     .as_ref()
                     .map_or(std::ptr::null(), |s| s as *const _),
+                grouped,
                 flat.as_mut_ptr(),
                 &mut ns,
             )

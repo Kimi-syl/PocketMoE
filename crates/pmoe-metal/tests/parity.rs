@@ -472,6 +472,41 @@ fn full_moe_scratch_and_mixed_quantization() -> Result<()> {
                 .collect::<Vec<_>>()
         };
         let batched = moe(&refs, &tasks(8), Some(&shared))?;
+        if down == Kind::IQ2XS {
+            for n in [1, 2, 3, 5, 8] {
+                let full = tasks(n);
+                let spec = MoeSharedSpec {
+                    alphas: &alphas[..n],
+                    ..shared
+                };
+                let mut samples = [Vec::new(), Vec::new()];
+                for trial in 0..12 {
+                    let mut pair = [vec![], vec![]];
+                    for mode in [trial % 2, 1 - trial % 2] {
+                        let start = std::time::Instant::now();
+                        pair[mode] = pmoe_metal::moe_with_grouping(
+                            &refs[..n],
+                            &full,
+                            Some(&spec),
+                            mode == 1,
+                        )?;
+                        if trial > 0 {
+                            samples[mode].push(start.elapsed().as_micros());
+                        }
+                    }
+                    for (a, b) in pair[0].iter().zip(&pair[1]) {
+                        assert_close("indirect routed experts", a, b, 1e-5, 0.999999);
+                    }
+                }
+                for sample in &mut samples {
+                    sample.sort_unstable();
+                }
+                eprintln!(
+                    "routed n={n} median_us separate={} grouped={}",
+                    samples[0][5], samples[1][5]
+                );
+            }
+        }
         for (t, row) in batched.iter().enumerate() {
             let one = MoeSharedSpec {
                 alphas: &alphas[t..=t],
