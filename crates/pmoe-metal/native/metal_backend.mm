@@ -55,21 +55,23 @@ struct SwiGluParams { uint32_t count, cols, gateStride, upStride, qStride, dStri
 struct ReduceParams { uint32_t tokens, rows, routedCount, downStride, hasShared, sharedOffset; };
 struct MixerNormParams { uint32_t tokens, qStep, dStep; };
 struct MixerSiluParams { uint32_t tokens, zStride, qStep, dStep, block32, hasInject; };
-struct MixerCombineParams { uint32_t tokens, gateStride; };
+struct MixerCombineParams { uint32_t tokens, gateStride, need256, need32; };
 
 id<MTLDevice> device;
 id<MTLCommandQueue> queue;
-id<MTLComputePipelineState> psoF32_1, psoF32_n;
-id<MTLComputePipelineState> psoBF16_1, psoBF16_n;
-id<MTLComputePipelineState> psoQ8_1, psoQ8_n;
+id<MTLComputePipelineState> psoF32_1row, psoF32_1, psoF32_n;
+id<MTLComputePipelineState> psoBF16_1row, psoBF16_1, psoBF16_n;
+id<MTLComputePipelineState> psoQ8_1row, psoQ8_1, psoQ8_n;
 id<MTLComputePipelineState> psoQ4K_1, psoQ4K_n;
 id<MTLComputePipelineState> psoQ5K_1, psoQ5K_n;
 id<MTLComputePipelineState> psoIQ1M_1, psoIQ1M_n;
+id<MTLComputePipelineState> psoIQ1S_1, psoIQ1S_n;
 id<MTLComputePipelineState> psoIQ2XXS_1, psoIQ2XXS_n;
-id<MTLComputePipelineState> psoIQ2Other;
+id<MTLComputePipelineState> psoIQ2XS_1, psoIQ2XS_n;
+id<MTLComputePipelineState> psoIQ2S_1, psoIQ2S_n;
 id<MTLComputePipelineState> psoRouted;
 id<MTLComputePipelineState> psoSwiGlu, psoReduce, psoQuant, psoResidual;
-id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine;
+id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine, psoMixCombineQuant;
 
 id<MTLBuffer> grids, activation, scales, output;
 id<MTLBuffer> moeGate, moeUp, moeMidQ, moeMidD, moeDown;
@@ -137,15 +139,34 @@ void encodeProjection(
     id<MTLComputePipelineState> pso = nil;
     bool fourRow = false;
     bool needsGrid = false;
+    const bool single = (p.tokens == 1);
+    const bool smallRows = single && (p.rows <= 512);
     switch (p.kind) {
-        case 0:  pso = (p.tokens == 1) ? psoF32_1    : psoF32_n;    fourRow = (p.tokens == 1); break;
-        case 30: pso = (p.tokens == 1) ? psoBF16_1   : psoBF16_n;   fourRow = (p.tokens == 1); break;
-        case 8:  pso = (p.tokens == 1) ? psoQ8_1     : psoQ8_n;     fourRow = (p.tokens == 1); break;
-        case 12: pso = (p.tokens == 1) ? psoQ4K_1    : psoQ4K_n;    fourRow = (p.tokens == 1); break;
-        case 13: pso = (p.tokens == 1) ? psoQ5K_1    : psoQ5K_n;    fourRow = (p.tokens == 1); break;
-        case 29: pso = (p.tokens == 1) ? psoIQ1M_1   : psoIQ1M_n;   fourRow = (p.tokens == 1); needsGrid = true; break;
-        case 16: pso = (p.tokens == 1) ? psoIQ2XXS_1 : psoIQ2XXS_n; fourRow = (p.tokens == 1); needsGrid = true; break;
-        default: pso = psoIQ2Other;                                 fourRow = false;           needsGrid = true; break;
+        case 0:
+            pso = single ? (smallRows ? psoF32_1row : psoF32_1) : psoF32_n;
+            fourRow = single && !smallRows;
+            break;
+        case 30:
+            pso = single ? (smallRows ? psoBF16_1row : psoBF16_1) : psoBF16_n;
+            fourRow = single && !smallRows;
+            break;
+        case 8:
+            pso = single ? (smallRows ? psoQ8_1row : psoQ8_1) : psoQ8_n;
+            fourRow = single && !smallRows;
+            break;
+        case 12:
+            pso = (single && p.rows > 260) ? psoQ4K_1 : psoQ4K_n;
+            fourRow = single && p.rows > 260;
+            break;
+        case 13:
+            pso = (single && p.rows > 260) ? psoQ5K_1 : psoQ5K_n;
+            fourRow = single && p.rows > 260;
+            break;
+        case 29: pso = single ? psoIQ1M_1   : psoIQ1M_n;   fourRow = single; needsGrid = true; break;
+        case 19: pso = single ? psoIQ1S_1   : psoIQ1S_n;   fourRow = single; needsGrid = true; break;
+        case 16: pso = single ? psoIQ2XXS_1 : psoIQ2XXS_n; fourRow = single; needsGrid = true; break;
+        case 17: pso = single ? psoIQ2XS_1  : psoIQ2XS_n;  fourRow = single; needsGrid = true; break;
+        default: pso = single ? psoIQ2S_1   : psoIQ2S_n;   fourRow = single; needsGrid = true; break;
     }
     [encoder setComputePipelineState:pso];
     [encoder setBuffer:weights offset:0 atIndex:0];
@@ -189,10 +210,13 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         id<MTLLibrary> lib = [device newLibraryWithData:data error:&error];
         if (!lib) { NSLog(@"PocketMoE metallib %@", error); return false; }
+        psoF32_1row  = makePso(lib, @"pmoe_f32_1row");
         psoF32_1     = makePso(lib, @"pmoe_f32_1");
         psoF32_n     = makePso(lib, @"pmoe_f32_n");
+        psoBF16_1row = makePso(lib, @"pmoe_bf16_1row");
         psoBF16_1    = makePso(lib, @"pmoe_bf16_1");
         psoBF16_n    = makePso(lib, @"pmoe_bf16_n");
+        psoQ8_1row   = makePso(lib, @"pmoe_q8_0_1row");
         psoQ8_1      = makePso(lib, @"pmoe_q8_0_1");
         psoQ8_n      = makePso(lib, @"pmoe_q8_0_n");
         psoQ4K_1     = makePso(lib, @"pmoe_q4k_1");
@@ -201,9 +225,14 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoQ5K_n     = makePso(lib, @"pmoe_q5k_n");
         psoIQ1M_1    = makePso(lib, @"pmoe_iq1m_1");
         psoIQ1M_n    = makePso(lib, @"pmoe_iq1m_n");
+        psoIQ1S_1    = makePso(lib, @"pmoe_iq1s_1");
+        psoIQ1S_n    = makePso(lib, @"pmoe_iq1s_n");
         psoIQ2XXS_1  = makePso(lib, @"pmoe_iq2xxs_1");
         psoIQ2XXS_n  = makePso(lib, @"pmoe_iq2xxs_n");
-        psoIQ2Other  = makePso(lib, @"pmoe_iq2_other");
+        psoIQ2XS_1   = makePso(lib, @"pmoe_iq2xs_1");
+        psoIQ2XS_n   = makePso(lib, @"pmoe_iq2xs_n");
+        psoIQ2S_1    = makePso(lib, @"pmoe_iq2s_1");
+        psoIQ2S_n    = makePso(lib, @"pmoe_iq2s_n");
         if (device.argumentBuffersSupport == MTLArgumentBuffersTier2) {
             psoRouted = makePso(lib, @"pmoe_routed");
         }
@@ -214,10 +243,15 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoMixNorm   = makePso(lib, @"pmoe_mixer_norm_q8");
         psoMixSilu   = makePso(lib, @"pmoe_mixer_silu_quant");
         psoMixCombine = makePso(lib, @"pmoe_mixer_combine");
-        if (!psoF32_1 || !psoF32_n || !psoBF16_1 || !psoBF16_n ||
-            !psoQ8_1 || !psoQ8_n || !psoQ4K_1 || !psoQ4K_n || !psoQ5K_1 || !psoQ5K_n ||
-            !psoIQ1M_1 || !psoIQ1M_n || !psoIQ2XXS_1 || !psoIQ2XXS_n || !psoIQ2Other ||
-            !psoQuant || !psoResidual || !psoSwiGlu || !psoReduce || !psoMixNorm || !psoMixSilu || !psoMixCombine) {
+        psoMixCombineQuant = makePso(lib, @"pmoe_mixer_combine_quant");
+        if (!psoF32_1row || !psoF32_1 || !psoF32_n ||
+            !psoBF16_1row || !psoBF16_1 || !psoBF16_n ||
+            !psoQ8_1row || !psoQ8_1 || !psoQ8_n ||
+            !psoQ4K_1 || !psoQ4K_n || !psoQ5K_1 || !psoQ5K_n ||
+            !psoIQ1M_1 || !psoIQ1M_n || !psoIQ1S_1 || !psoIQ1S_n ||
+            !psoIQ2XXS_1 || !psoIQ2XXS_n || !psoIQ2XS_1 || !psoIQ2XS_n || !psoIQ2S_1 || !psoIQ2S_n ||
+            !psoQuant || !psoResidual || !psoSwiGlu || !psoReduce ||
+            !psoMixNorm || !psoMixSilu || !psoMixCombine || !psoMixCombineQuant) {
             return false;
         }
         queue = [device newCommandQueue];
@@ -666,23 +700,25 @@ extern "C" bool pm_gpu_mixer(
         }
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Stage 5: weighted sigmoid combine (8192 -> 2048).
-        MixerCombineParams cp = { uint32_t(tokenCount), 8192 };
-        [encoder setComputePipelineState:psoMixCombine];
+        // Stage 5 (+ fused projection quantization): weighted sigmoid combine (8192 -> 2048)
+        // and direct in-register Q8_K / Q8_0 quantization without an intermediate barrier.
+        constexpr size_t q32 = 8 * 2048, d32 = 8 * 8 * sizeof(float);
+        MixerCombineParams cp = { uint32_t(tokenCount), 8192, need256 ? 1u : 0u, need32 ? 1u : 0u };
+        [encoder setComputePipelineState:psoMixCombineQuant];
         [encoder setBuffer:mixNorm offset:0 atIndex:0];
         [encoder setBuffer:moeDown offset:0 atIndex:1];
         [encoder setBuffer:output offset:0 atIndex:2];
-        [encoder setBytes:&cp length:sizeof(cp) atIndex:3];
-        [encoder dispatchThreads:MTLSizeMake(tokenCount * 2048, 1, 1)
+        [encoder setBuffer:activation offset:0 atIndex:3];
+        [encoder setBuffer:scales offset:0 atIndex:4];
+        [encoder setBuffer:activation offset:q32 atIndex:5];
+        [encoder setBuffer:scales offset:d32 atIndex:6];
+        [encoder setBytes:&cp length:sizeof(cp) atIndex:7];
+        [encoder dispatchThreads:MTLSizeMake(tokenCount * 8 * 32, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         // Feed the mixed representation directly to the attention matrices,
         // routers, or vocabulary head without a CPU readback and re-upload.
-        constexpr size_t q32 = 8 * 2048, d32 = 8 * 8 * sizeof(float);
         if (count) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        if (need256) quantize(2048, 256, 0, 0);
-        if (need32) quantize(2048, 32, q32, d32);
-        if (need256 || need32) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         for (size_t i = 0; i < count; ++i) {
             const Projection &proj = projections[i];
             id<MTLBuffer> w = (__bridge id<MTLBuffer>)proj.handle;

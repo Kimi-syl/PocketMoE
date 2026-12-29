@@ -184,7 +184,16 @@ fn projections_on_real_gpu() -> Result<()> {
             .all(|v| v.len() == rows && v.iter().all(|&x| x == 0.))
     );
     // Measure wall time including activation quantization, submission and readback.
-    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q8_0, Kind::IQ1M, Kind::IQ2XXS] {
+    for kind in [
+        Kind::Q4K,
+        Kind::Q5K,
+        Kind::Q8_0,
+        Kind::IQ1M,
+        Kind::IQ1S,
+        Kind::IQ2XXS,
+        Kind::IQ2XS,
+        Kind::IQ2S,
+    ] {
         let rows = 16384;
         let mut weights = Buffer::new(rows * kind.bytes(2048)?)?;
         for w in weights.iter_mut() {
