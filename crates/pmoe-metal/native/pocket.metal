@@ -491,14 +491,14 @@ inline void k_lane(device const uchar *b, uint lane, thread short4 &w0, thread s
 }
 
 template<bool five>
-inline float k_row_lane(device const uchar *b, uint lane, short4 x0, short4 x1, int sum, float sc) {
+inline float k_row_lane(device const uchar *b, uint lane, short4 x0, short4 x1, int sum, float sc, float acc) {
     short4 w0, w1;
     int scale, bias;
     k_lane<five>(b, lane, w0, w1, scale, bias);
     int a = dot_short4x2(w0, w1, x0, x1) * scale;
     int m = sum * bias;
     float2 dm = float2(*(device const half2 *)b) * sc;
-    return fma(dm.x, float(a), -dm.y * float(m));
+    return fma(dm.x, float(a), fma(-dm.y, float(m), acc));
 }
 
 template<bool five>
@@ -512,15 +512,15 @@ inline void k_single(device const uchar *weights, device const char *activation,
     uint blocks = p.cols / 256;
     if (first + 3 < p.rows) {
         for (uint i = 0; i < blocks; ++i) {
-            device const char4 *x = (device const char4 *)(activation + i * 256 + 8 * lane);
-            short4 x0 = short4(x[0]), x1 = short4(x[1]);
+            uint2 xv = *(device const uint2 *)(activation + i * 256 + 8 * lane);
+            short4 x0 = short4(as_type<char4>(xv.x)), x1 = short4(as_type<char4>(xv.y));
             int sum = sum8(x0, x1);
             float sc = scales[i];
             device const uchar *b = base + i * (five ? 176 : 144);
-            total.x += k_row_lane<five>(b, lane, x0, x1, sum, sc);
-            total.y += k_row_lane<five>(b + p.stride, lane, x0, x1, sum, sc);
-            total.z += k_row_lane<five>(b + 2 * p.stride, lane, x0, x1, sum, sc);
-            total.w += k_row_lane<five>(b + 3 * p.stride, lane, x0, x1, sum, sc);
+            total.x = k_row_lane<five>(b, lane, x0, x1, sum, sc, total.x);
+            total.y = k_row_lane<five>(b + p.stride, lane, x0, x1, sum, sc, total.y);
+            total.z = k_row_lane<five>(b + 2 * p.stride, lane, x0, x1, sum, sc, total.z);
+            total.w = k_row_lane<five>(b + 3 * p.stride, lane, x0, x1, sum, sc, total.w);
         }
         total = simd_sum(total);
         if (lane == 0) {
@@ -532,14 +532,14 @@ inline void k_single(device const uchar *weights, device const char *activation,
         return;
     }
     for (uint i = 0; i < blocks; ++i) {
-        device const char4 *x = (device const char4 *)(activation + i * 256 + 8 * lane);
-        short4 x0 = short4(x[0]), x1 = short4(x[1]);
+        uint2 xv = *(device const uint2 *)(activation + i * 256 + 8 * lane);
+        short4 x0 = short4(as_type<char4>(xv.x)), x1 = short4(as_type<char4>(xv.y));
         int sum = sum8(x0, x1);
         float sc = scales[i];
         device const uchar *b = base + i * (five ? 176 : 144);
         for (uint r = 0; r < 4; ++r) {
             if (first + r < p.rows)
-                total[r] += k_row_lane<five>(b + r * p.stride, lane, x0, x1, sum, sc);
+                total[r] = k_row_lane<five>(b + r * p.stride, lane, x0, x1, sum, sc, total[r]);
         }
     }
     total = simd_sum(total);

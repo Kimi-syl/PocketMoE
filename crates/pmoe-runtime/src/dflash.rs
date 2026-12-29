@@ -95,8 +95,8 @@ impl DecodeTiming {
             return;
         }
         self.draft_samples += 1;
-        if self.draft_samples >= 3 && self.draft_us > self.direct_us * 1.1 {
-            self.direct_left = 12;
+        if self.draft_samples >= 3 && self.draft_us > self.direct_us * 1.05 {
+            self.direct_left = 24;
             self.draft_us = 0.;
             self.draft_samples = 0;
         } else if self.draft_samples.is_multiple_of(16) {
@@ -510,19 +510,25 @@ impl Draft {
         let b = ids.len();
         let base_pos = seq.pos();
         let mut features: Vec<Vec<f32>> = (0..b).map(|_| Vec::with_capacity(10240)).collect();
-        let hs = m.trace_batch(seq, &ids, Some(&mut self.trace), |i, batch_h| {
-            if TAPS.contains(&(i + 1)) {
-                for (feat, h) in features.iter_mut().zip(batch_h) {
-                    for j in 0..2048 {
-                        feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
+        let (hs, pre_logits) = m.trace_batch_inner(
+            seq,
+            &ids,
+            Some(&mut self.trace),
+            b <= 4 && pmoe_metal::can_dispatch(),
+            |i, batch_h| {
+                if TAPS.contains(&(i + 1)) {
+                    for (feat, h) in features.iter_mut().zip(batch_h) {
+                        for j in 0..2048 {
+                            feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
+                        }
                     }
                 }
-            }
-        })?;
+            },
+        )?;
         let mut verified = Vec::with_capacity(b);
         let mut next = eos;
         // Score four candidates per weight pass. Keep early exit on CPU.
-        let mut scores = Vec::new().into_iter();
+        let mut scores = pre_logits.unwrap_or_default().into_iter();
         for j in 0..b {
             if scores.len() == 0 {
                 if pmoe_metal::can_dispatch() {
@@ -569,7 +575,7 @@ mod tests {
             assert!(!t.direct());
             t.record(true, 300., 2);
         }
-        for _ in 0..12 {
+        for _ in 0..24 {
             assert!(t.direct());
             t.record(false, 100., 1);
         }

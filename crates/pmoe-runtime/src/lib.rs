@@ -137,11 +137,16 @@ impl Model {
         logits: bool,
         mut observe: impl FnMut(usize, &[f32]),
     ) -> Result<Vec<f32>> {
-        let hs = self.trace_batch(seq, &[id], None, |i, rows| observe(i, &rows[0]))?;
+        let (hs, head_logits) =
+            self.trace_batch_inner(seq, &[id], None, logits, |i, rows| observe(i, &rows[0]))?;
         if !logits {
             return Ok(vec![]);
         }
-        let scores = self.logits_for(&hs[0])?;
+        let scores = if let Some(mut rows) = head_logits {
+            rows.remove(0)
+        } else {
+            self.logits_for(&hs[0])?
+        };
         seq.next_greedy = Some(greedy(&scores)?);
         Ok(scores)
     }
@@ -169,9 +174,20 @@ impl Model {
         &mut self,
         seq: &mut Sequence,
         ids: &[u32],
-        mut trace: Option<&mut BatchTrace>,
-        mut observe: impl FnMut(usize, &[Vec<f32>]),
+        trace: Option<&mut BatchTrace>,
+        observe: impl FnMut(usize, &[Vec<f32>]),
     ) -> Result<Vec<Vec<f32>>> {
+        Ok(self.trace_batch_inner(seq, ids, trace, false, observe)?.0)
+    }
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn trace_batch_inner(
+        &mut self,
+        seq: &mut Sequence,
+        ids: &[u32],
+        mut trace: Option<&mut BatchTrace>,
+        want_head_logits: bool,
+        mut observe: impl FnMut(usize, &[Vec<f32>]),
+    ) -> Result<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)> {
         let b = ids.len();
         ensure!(
             b > 0 && seq.pos() + b <= seq.capacity(),
@@ -201,11 +217,14 @@ impl Model {
         let (ple_prev, ple_older) = self.ple.history_pair(seq.tokens());
         let ple_ref = &self.ple;
         let layers = &self.layers;
+        let head = &self.head;
+        let output = &self.output;
         let ring = &mut self.ring;
         let metrics_out = &mut self.metrics;
         let totals = &mut self.totals;
         let prefetch = self.prefetch;
         let chained = self.chained;
+        let mut head_logits: Option<Vec<Vec<f32>>> = None;
         #[allow(clippy::type_complexity)]
         enum PendingNext {
             None,
@@ -373,6 +392,15 @@ impl Model {
                             }
                             _ => ChainNext::None,
                         }
+                    } else if want_head_logits && b <= 4 {
+                        if let Some(next_mix) = head.metal() {
+                            ChainNext::Mixer {
+                                next_mix,
+                                projections: vec![output.projection()],
+                            }
+                        } else {
+                            ChainNext::None
+                        }
                     } else {
                         ChainNext::None
                     }
@@ -424,14 +452,18 @@ impl Model {
                     ChainOutcome::Mixer(res) => {
                         hs = res.residual.expect("missing moe_mixer residual");
                         let mut projs = res.projected.into_iter();
-                        pending = PendingNext::QsaInputs {
-                            xs: res.mixed,
-                            inject: res.inject,
-                            qs: projs.next().unwrap(),
-                            ks: projs.next().unwrap(),
-                            vs: projs.next().unwrap(),
-                            iks: projs.next().unwrap(),
-                        };
+                        if i + 1 == layers.len() {
+                            head_logits = projs.next();
+                        } else {
+                            pending = PendingNext::QsaInputs {
+                                xs: res.mixed,
+                                inject: res.inject,
+                                qs: projs.next().unwrap(),
+                                ks: projs.next().unwrap(),
+                                vs: projs.next().unwrap(),
+                                iks: projs.next().unwrap(),
+                            };
+                        }
                     }
                 }
                 metrics.expert_us = expert_start.elapsed().as_micros() as u64;
@@ -466,7 +498,7 @@ impl Model {
         })?;
 
         seq.commit_tokens(ids)?;
-        Ok(hs)
+        Ok((hs, head_logits))
     }
     /// Restore `seq` bit-exactly to `base_pos + accepted` after a verify batch of size `batch_len`.
     pub fn rollback_batch(
