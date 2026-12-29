@@ -516,8 +516,7 @@ impl Draft {
         for j in 0..b {
             if scores.len() == 0 {
                 if pmoe_metal::can_dispatch() {
-                    let mixed = m.head.mix_batch(&hs[j..(j + 4).min(b)]).0;
-                    scores = m.output.many(&mixed).into_iter();
+                    scores = m.logits_batch(&hs[j..(j + 4).min(b)]).into_iter();
                 } else {
                     scores = vec![m.logits_for(&hs[j])?].into_iter();
                 }

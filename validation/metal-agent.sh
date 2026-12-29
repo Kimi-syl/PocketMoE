@@ -28,4 +28,14 @@ if [[ "${QUALITY:-false}" == true ]]; then
     PMOE_LOGITS_DIR=results/quality/compact "$cli" record "$PMOE_PACKED" "$root/compact.ple3" validation/oracle 16
     exit 0
 fi
+if [[ "${PIPELINE:-false}" == true ]]; then
+    test "$(df -k "$root" | tail -1 | awk '{print $4}')" -gt 15000000
+    cargo build --locked --release -p pmoe-cli --features metal
+    target/release/pmoe pack "$PMOE_PACKED" "$root/first.pmoe"
+    target/release/pmoe compact-ple "$PMOE_PLE" "$root/second.ple1" 1
+    export PMOE_PACKED="$root/first.pmoe" PMOE_PLE="$root/second.ple1"
+    unset PMOE_CHECK_ORACLE PMOE_COMPARE_CPU
+    cargo test --locked --release -p pmoe-runtime --features metal --test pipeline -- --ignored --nocapture
+    exit 0
+fi
 cargo test --locked --release -p pmoe-runtime --features metal --test throughput -- --ignored --nocapture

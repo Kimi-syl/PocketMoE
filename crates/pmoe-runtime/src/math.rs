@@ -27,6 +27,14 @@ pub fn project_rows(kind: pmoe_quant::Kind, stride: usize, data: &[u8], x: &[f32
     }
 }
 impl Matrix {
+    pub fn projection(&self) -> pmoe_metal::Projection<'_> {
+        debug_assert_eq!(self.shape.dims[0], 2048);
+        pmoe_metal::Projection {
+            buffer: &self.data,
+            kind: self.shape.kind,
+            rows: self.shape.rows(),
+        }
+    }
     pub fn load(a: &Archive, name: &str, cols: usize, rows: usize) -> Result<Self> {
         let shape = a.tensor(name)?.clone();
         ensure!(

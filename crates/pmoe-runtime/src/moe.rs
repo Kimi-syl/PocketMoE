@@ -42,96 +42,110 @@ impl Mixer {
             && self.down.shape.kind == Kind::Q8_0
             && matches!(self.up.shape.kind, Kind::Q8_0 | Kind::Q4K | Kind::Q5K)
     }
-    pub fn mix_for_moe_batch(
+    fn metal(&self) -> Option<pmoe_metal::Mixer<'_>> {
+        self.can_fuse_gpu().then(|| pmoe_metal::Mixer {
+            gamma: self.gamma_gpu.as_ref().unwrap(),
+            down_buf: &self.down.data,
+            down_kind: self.down.shape.kind,
+            down_rows: self.down.shape.rows(),
+            up_buf: &self.up.data,
+            up_kind: self.up.shape.kind,
+        })
+    }
+
+    pub fn inputs<const N: usize>(
         &self,
-        xs: &[Vec<f32>],
+        hs: &[Vec<f32>],
+        matrices: [&Matrix; N],
+        chained: bool,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, [Vec<Vec<f32>>; N]) {
+        if chained
+            && hs.len() <= 8
+            && let Some(mixer) = self.metal()
+        {
+            let xs: Vec<_> = hs.iter().map(Vec::as_slice).collect();
+            let projections = matrices.map(Matrix::projection);
+            if let Ok(result) = mixer.project(&xs, None, &projections) {
+                let mut outputs = result.projected.into_iter();
+                return (
+                    result.mixed,
+                    result.inject,
+                    std::array::from_fn(|_| outputs.next().unwrap()),
+                );
+            }
+        }
+        let (mixed, inject) = self.mix_batch(hs);
+        let refs: Vec<_> = mixed.iter().map(Vec::as_slice).collect();
+        let projected = Matrix::group(matrices, &refs);
+        (mixed, inject, projected)
+    }
+
+    pub fn head(&self, hs: &[&[f32]], output: &Matrix) -> Option<Vec<Vec<f32>>> {
+        let result = self
+            .metal()?
+            .project(hs, None, &[output.projection()])
+            .ok()?;
+        result.projected.into_iter().next()
+    }
+
+    pub fn after_attention(
+        &self,
+        hs: &mut [Vec<f32>],
+        output: &Matrix,
+        ys: &[Vec<f32>],
+        inject: &[Vec<f32>],
         cur: &Moe,
         next: Option<&Moe>,
+        chained: bool,
     ) -> (
         Vec<Vec<f32>>,
         Vec<Vec<f32>>,
         Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
     ) {
-        if self.can_fuse_gpu()
-            && !xs.is_empty()
-            && cur.router.shape.kind == Kind::F32
-            && next.is_none_or(|n| n.router.shape.kind == Kind::F32)
-        {
-            let gamma = self.gamma_gpu.as_ref().unwrap();
-            let r0 = Some((&cur.router.data, cur.router.shape.rows()));
-            let r1 = next.map(|n| (&n.router.data, n.router.shape.rows()));
-            let mut mixed = Vec::with_capacity(xs.len());
-            let mut injects = Vec::with_capacity(xs.len());
-            let mut cur_logits = Vec::with_capacity(xs.len());
-            let mut nxt_logits = Vec::with_capacity(if next.is_some() { xs.len() } else { 0 });
-            let mut ok = true;
-            for chunk in xs.chunks(8) {
-                let refs: Vec<&[f32]> = chunk.iter().map(Vec::as_slice).collect();
-                match pmoe_metal::mixer_with_routers(
-                    gamma,
-                    &self.down.data,
-                    self.down.shape.kind,
-                    self.down.shape.rows(),
-                    &self.up.data,
-                    self.up.shape.kind,
-                    r0,
-                    r1,
-                    &refs,
-                ) {
-                    Ok((m, inj, c, n)) => {
-                        mixed.extend(m);
-                        injects.extend(inj);
-                        cur_logits.extend(c);
-                        nxt_logits.extend(n);
-                    }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
+        let mixer = self.metal().filter(|_| hs.len() <= 8);
+        let routers: Vec<_> = std::iter::once(cur)
+            .chain(next)
+            .map(|m| m.router.projection())
+            .collect();
+        if chained && let Some(gpu) = &mixer {
+            let refs: Vec<_> = hs.iter().map(Vec::as_slice).collect();
+            let inputs: Vec<_> = ys.iter().map(Vec::as_slice).collect();
+            let gates: Vec<_> = inject.iter().map(Vec::as_slice).collect();
+            let blend = pmoe_metal::Blend {
+                weight: &output.data,
+                kind: output.shape.kind,
+                inputs: &inputs,
+                inject: &gates,
+            };
+            if let Ok(result) = gpu.project(&refs, Some(&blend), &routers) {
+                // Publish residuals only when the entire command succeeded.
+                for (dst, src) in hs.iter_mut().zip(result.residual.unwrap()) {
+                    *dst = src;
                 }
-            }
-            if ok {
-                let routed = (cur_logits, next.map(|_| nxt_logits));
-                return (mixed, injects, Some(routed));
+                let mut scores = result.projected.into_iter();
+                return (
+                    result.mixed,
+                    result.inject,
+                    Some((scores.next().unwrap(), scores.next())),
+                );
             }
         }
-        let (mixed, injects) = self.mix_batch(xs);
+        for ((h, y), inj) in hs.iter_mut().zip(output.many(ys)).zip(inject) {
+            combine(h, &y, inj);
+        }
+        if let Some(gpu) = mixer {
+            let refs: Vec<_> = hs.iter().map(Vec::as_slice).collect();
+            if let Ok(result) = gpu.project(&refs, None, &routers) {
+                let mut scores = result.projected.into_iter();
+                return (
+                    result.mixed,
+                    result.inject,
+                    Some((scores.next().unwrap(), scores.next())),
+                );
+            }
+        }
+        let (mixed, injects) = self.mix_batch(hs);
         (mixed, injects, None)
-    }
-    pub fn mix_for_moe(
-        &self,
-        x: &[f32],
-        cur: &Moe,
-        next: Option<&Moe>,
-    ) -> (Vec<f32>, Vec<f32>, Option<(Vec<f32>, Option<Vec<f32>>)>) {
-        if self.can_fuse_gpu()
-            && cur.router.shape.kind == Kind::F32
-            && next.is_none_or(|n| n.router.shape.kind == Kind::F32)
-        {
-            let gamma = self.gamma_gpu.as_ref().unwrap();
-            let r0 = Some((&cur.router.data, cur.router.shape.rows()));
-            let r1 = next.map(|n| (&n.router.data, n.router.shape.rows()));
-            if let Ok((mut m, mut inj, mut c, mut n)) = pmoe_metal::mixer_with_routers(
-                gamma,
-                &self.down.data,
-                self.down.shape.kind,
-                self.down.shape.rows(),
-                &self.up.data,
-                self.up.shape.kind,
-                r0,
-                r1,
-                &[x],
-            ) {
-                let nxt = if next.is_some() {
-                    Some(n.remove(0))
-                } else {
-                    None
-                };
-                return (m.remove(0), inj.remove(0), Some((c.remove(0), nxt)));
-            }
-        }
-        let (m, inj) = self.mix(x);
-        (m, inj, None)
     }
     pub fn mix_batch(&self, xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         if self.can_fuse_gpu() && !xs.is_empty() {

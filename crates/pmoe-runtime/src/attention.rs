@@ -226,27 +226,21 @@ impl Qsa {
             });
         Ok(y)
     }
-    pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Result<Vec<f32>> {
-        let pos = seq.pos();
-        let [q, k, v, ik] = Matrix::group([&self.q, &self.k, &self.v, &self.ik], &[x])
-            .map(|mut rows| rows.pop().unwrap());
-        let y = self.attend_one(x, q, k, v, &ik, seq, slot, pos)?;
-        Ok(self.out.mv(&y))
-    }
-    pub fn forward_batch(
+    pub fn attend(
         &self,
-        xs: &[Vec<f32>],
+        mixer: &crate::Mixer,
+        hs: &[Vec<f32>],
         seq: &mut Sequence,
         slot: usize,
         base_pos: usize,
-    ) -> Result<Vec<Vec<f32>>> {
-        let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-        let [qs, ks, vs, iks] = Matrix::group([&self.q, &self.k, &self.v, &self.ik], &refs);
+        chained: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, &Matrix)> {
+        let (xs, inject, [qs, ks, vs, iks]) =
+            mixer.inputs(hs, [&self.q, &self.k, &self.v, &self.ik], chained);
         let mut ys = Vec::with_capacity(xs.len());
         for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
             ys.push(self.attend_one(&xs[i], q, k, v, ik, seq, slot, base_pos + i)?);
         }
-        let y_refs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
-        Ok(self.out.mv_batch(&y_refs))
+        Ok((ys, inject, &self.out))
     }
 }

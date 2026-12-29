@@ -63,6 +63,8 @@ pub struct Model {
     pub metrics: Vec<LayerMetrics>,
     pub totals: [LayerMetrics; 40],
     pub prefetch: bool,
+    /// Allow A/B measurement of command chaining on the same Metal device.
+    pub chained: bool,
 }
 impl Model {
     pub fn open(
@@ -117,6 +119,7 @@ impl Model {
                 ..Default::default()
             }),
             prefetch: false,
+            chained: true,
         })
     }
     pub fn archive(&self) -> &Archive {
@@ -134,98 +137,30 @@ impl Model {
         logits: bool,
         mut observe: impl FnMut(usize, &[f32]),
     ) -> Result<Vec<f32>> {
-        ensure!(seq.pos() < seq.capacity(), "context limit reached");
-        let mut x = vec![0.; 2048];
-        let name = "token_embd.weight";
-        self.arch
-            .tensor(name)?
-            .kind
-            .decode(&self.arch.row(name, id as usize)?, &mut x)?;
-        let mut h = x.repeat(4);
-        self.metrics.clear();
-
-        let (ple_prev, ple_older) = self.ple.history_pair(seq.tokens());
-        let ple_ref = &self.ple;
-        let layers = &self.layers;
-        let ring = &mut self.ring;
-        let metrics_out = &mut self.metrics;
-        let totals = &mut self.totals;
-        let prefetch = self.prefetch;
-        std::thread::scope(|scope| -> Result<()> {
-            let mut ple_job =
-                Some(scope.spawn(move || ple_ref.rows_from_pair(ple_prev, ple_older, id)));
-            for (i, l) in layers.iter().enumerate() {
-                let metal_start = pmoe_metal::gpu_ns();
-                let start = Instant::now();
-                let mut metrics = LayerMetrics {
-                    layer: i,
-                    ..Default::default()
-                };
-                if i == 1 {
-                    let emb = ple_job
-                        .take()
-                        .unwrap()
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("PLE prefetch worker panicked"))??;
-                    ple_ref.forward(&mut h, seq, &emb);
-                }
-                let (mixed, inject) = l.attn_mix.mix(&h);
-                let y = match &l.attn {
-                    Attention::Delta(d) => d.forward(&mixed, seq, i - i / 4),
-                    Attention::Sparse(a) => a.forward(&mixed, seq, i / 4)?,
-                };
-                combine(&mut h, &y, &inject);
-                metrics.attention_us = start.elapsed().as_micros() as u64;
-                let next = if prefetch {
-                    layers.get(i + 1).map(|l| &l.moe)
-                } else {
-                    None
-                };
-                let (input, inject, pre_logits) = l.ffn_mix.mix_for_moe(&h, &l.moe, next);
-                let expert_start = Instant::now();
-                let y = l
-                    .moe
-                    .forward_with_logits(&input, ring, next, pre_logits, &mut metrics)?;
-                combine(&mut h, &y, &inject);
-                metrics.expert_us = expert_start.elapsed().as_micros() as u64;
-                metrics.total_us = start.elapsed().as_micros() as u64;
-                metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
-                #[cfg(target_os = "ios")]
-                {
-                    unsafe extern "C" {
-                        fn os_proc_available_memory() -> usize;
-                    }
-                    // SAFETY: Apple's process memory query has no arguments.
-                    metrics.free_bytes = unsafe { os_proc_available_memory() };
-                }
-                let total = &mut totals[i];
-                total.requests += metrics.requests;
-                total.free_bytes = metrics.free_bytes;
-                total.total_us += metrics.total_us;
-                total.attention_us += metrics.attention_us;
-                total.expert_us += metrics.expert_us;
-                total.ready_us += metrics.ready_us;
-                total.read_us += metrics.read_us;
-                total.metal_us += metrics.metal_us;
-                total.cache_hits += metrics.cache_hits;
-                total.prefetched += metrics.prefetched;
-                total.prefetch_hits += metrics.prefetch_hits;
-                metrics_out.push(metrics);
-                observe(i, &h);
-            }
-            Ok(())
-        })?;
-
-        seq.commit_token(id)?;
+        let hs = self.trace_batch(seq, &[id], None, |i, rows| observe(i, &rows[0]))?;
         if !logits {
             return Ok(vec![]);
         }
-        let scores = self.logits_for(&h)?;
+        let scores = self.logits_for(&hs[0])?;
         seq.next_greedy = Some(greedy(&scores)?);
         Ok(scores)
     }
     pub fn logits_for(&self, h: &[f32]) -> Result<Vec<f32>> {
+        if self.chained
+            && let Some(mut rows) = self.head.head(&[h], &self.output)
+        {
+            return Ok(rows.remove(0));
+        }
         Ok(self.output.mv(&self.head.mix(h).0))
+    }
+    fn logits_batch(&self, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        if self.chained && pmoe_metal::can_dispatch() {
+            let refs: Vec<_> = hs.iter().map(Vec::as_slice).collect();
+            if let Some(rows) = self.head.head(&refs, &self.output) {
+                return rows;
+            }
+        }
+        self.output.many(&self.head.mix_batch(hs).0)
     }
     /// Run a batch of tokens (`ids.len() >= 1`) through all 40 layers together,
     /// deduplicating MoE expert reads per layer. When `trace` is `Some`, records
@@ -270,6 +205,7 @@ impl Model {
         let metrics_out = &mut self.metrics;
         let totals = &mut self.totals;
         let prefetch = self.prefetch;
+        let chained = self.chained;
         std::thread::scope(|scope| -> Result<()> {
             let mut ple_job =
                 Some(scope.spawn(move || ple_ref.rows_batch_from_pair(ple_prev, ple_older, ids)));
@@ -293,26 +229,25 @@ impl Model {
                         trace.as_deref_mut().map(|tr| &mut tr.ple),
                     );
                 }
-                let (mixed, attn_injects) = l.attn_mix.mix_batch(&hs);
-                let attn_ys = match &l.attn {
+                let (ys, inject, output) = match &l.attn {
                     Attention::Delta(d) => {
                         let slot = i - i / 4;
                         let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
-                        d.forward_batch(&mixed, seq, slot, rep)
+                        d.attend(&l.attn_mix, &hs, seq, slot, rep, chained)
                     }
-                    Attention::Sparse(a) => a.forward_batch(&mixed, seq, i / 4, base_pos)?,
+                    Attention::Sparse(a) => {
+                        a.attend(&l.attn_mix, &hs, seq, i / 4, base_pos, chained)?
+                    }
                 };
-                for ((h, y), inj) in hs.iter_mut().zip(&attn_ys).zip(&attn_injects) {
-                    combine(h, y, inj);
-                }
-                metrics.attention_us = start.elapsed().as_micros() as u64;
                 let next = if prefetch {
                     layers.get(i + 1).map(|l| &l.moe)
                 } else {
                     None
                 };
-                let (ffn_inputs, ffn_injects, pre_logits) =
-                    l.ffn_mix.mix_for_moe_batch(&hs, &l.moe, next);
+                let (ffn_inputs, ffn_injects, pre_logits) = l
+                    .ffn_mix
+                    .after_attention(&mut hs, output, &ys, &inject, &l.moe, next, chained);
+                metrics.attention_us = start.elapsed().as_micros() as u64;
                 let expert_start = Instant::now();
                 let moe_ys = l.moe.forward_batch_with_logits(
                     &ffn_inputs,

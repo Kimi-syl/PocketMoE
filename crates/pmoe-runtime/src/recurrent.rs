@@ -104,35 +104,30 @@ impl Delta {
             });
         result
     }
-    pub fn forward(&self, x: &[f32], seq: &mut Sequence, slot: usize) -> Vec<f32> {
-        let [mut zs, mut bas] = Matrix::group([&self.qkvz, &self.ba], &[x]);
-        let result = self.step_state(zs.pop().unwrap(), &bas.pop().unwrap(), seq, slot, None);
-        self.output.mv(&result)
-    }
-    pub fn forward_batch(
+    pub fn attend(
         &self,
-        xs: &[Vec<f32>],
+        mixer: &crate::Mixer,
+        hs: &[Vec<f32>],
         seq: &mut Sequence,
         slot: usize,
         mut replays: Option<&mut Vec<DeltaReplay>>,
-    ) -> Vec<Vec<f32>> {
-        let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-        let [zs, bas] = Matrix::group([&self.qkvz, &self.ba], &refs);
-        let save = xs.len().saturating_sub(1);
+        chained: bool,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, &Matrix) {
+        let (_, inject, [zs, bas]) = mixer.inputs(hs, [&self.qkvz, &self.ba], chained);
+        let save = hs.len().saturating_sub(1);
         if let Some(ref mut r) = replays
             && r.len() < save
         {
             r.resize_with(save, DeltaReplay::default);
         }
-        let mut results = Vec::with_capacity(xs.len());
+        let mut results = Vec::with_capacity(hs.len());
         for (i, (z, ba)) in zs.into_iter().zip(&bas).enumerate() {
             let rec = replays
                 .as_deref_mut()
                 .and_then(|r| (i < save).then(|| &mut r[i]));
             results.push(self.step_state(z, ba, seq, slot, rec));
         }
-        let out_refs: Vec<&[f32]> = results.iter().map(Vec::as_slice).collect();
-        self.output.mv_batch(&out_refs)
+        (results, inject, &self.output)
     }
     /// Replay only the state transition from saved projections (bit-exact rollback).
     pub fn replay(&self, seq: &mut Sequence, slot: usize, rec: &DeltaReplay) {
@@ -238,9 +233,6 @@ impl Ple {
         };
         (prev, older)
     }
-    pub fn rows_from_pair(&self, prev: u32, older: u32, id: u32) -> Result<Vec<f32>> {
-        self.rows_with_history(prev, older, id)
-    }
     pub fn rows_batch_from_pair(
         &self,
         hist_prev: u32,
@@ -279,9 +271,6 @@ impl Ple {
             })?;
         Ok(emb)
     }
-    pub fn forward(&self, h: &mut [f32], seq: &mut Sequence, emb: &[f32]) {
-        self.forward_record(h, seq, emb, None);
-    }
     fn apply_kv(
         &self,
         h: &mut [f32],
@@ -315,16 +304,6 @@ impl Ple {
         for i in 0..8192 {
             h[i] += gated[i] + y[i];
         }
-    }
-    pub fn forward_record(
-        &self,
-        h: &mut [f32],
-        seq: &mut Sequence,
-        emb: &[f32],
-        record: Option<&mut Vec<f32>>,
-    ) {
-        let [mut ks, mut vs] = Matrix::group([&self.key, &self.value], &[emb]);
-        self.apply_kv(h, seq, ks.pop().unwrap(), vs.pop().unwrap(), record);
     }
     pub fn forward_batch(
         &self,

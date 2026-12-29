@@ -8,6 +8,10 @@ on:
         description: 'Run the 22.8 GB Qwen4 Metal agent benchmark'
         type: boolean
         default: false
+      pipeline:
+        description: 'Compare separate and chained commands with packed Qwen4 and 1-bit PLE'
+        type: boolean
+        default: false
       quality:
         description: 'Record original and 3-bit logits on the public quality fixtures'
         type: boolean
@@ -42,8 +46,9 @@ jobs:
       - name: Check ARM expert kernels against the portable dot products
         run: cargo test --locked --release -p pmoe-quant --test simd
       - name: Benchmark direct and adaptive decode with Qwen4 on Metal
-        if: github.event_name == 'workflow_dispatch' && (inputs.full_model || inputs.quality)
+        if: github.event_name == 'workflow_dispatch' && (inputs.full_model || inputs.quality || inputs.pipeline)
         env:
+          PIPELINE: ${{ inputs.pipeline }}
           QUALITY: ${{ inputs.quality }}
         timeout-minutes: 35
         run: bash validation/metal-agent.sh
