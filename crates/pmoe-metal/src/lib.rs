@@ -182,6 +182,7 @@ pub fn supported(k: Kind) -> bool {
             | Kind::Q4K
             | Kind::Q5K
             | Kind::IQ1M
+            | Kind::IQ1S
             | Kind::IQ2XXS
             | Kind::IQ2XS
             | Kind::IQ2S

@@ -90,6 +90,7 @@ fn projections_on_real_gpu() -> Result<()> {
         Kind::Q5K,
         Kind::Q8_0,
         Kind::IQ1M,
+        Kind::IQ1S,
         Kind::IQ2XXS,
         Kind::IQ2XS,
         Kind::IQ2S,
@@ -236,92 +237,94 @@ fn fused_moe_and_mixer_match_cpu() -> Result<()> {
     let silu = |v: f32| v / (1.0 + (-v).exp());
     let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
 
-    // 1. Fused MoE (IQ1M gate/up + IQ2XXS down + Q5K shared) for B=1 and B=3.
-    let gate_sz = Kind::IQ1M.bytes(2048)? * 512;
-    let up_sz = Kind::IQ1M.bytes(2048)? * 512;
-    let down_sz = Kind::IQ2XXS.bytes(512)? * 2048;
-    let mut exp_bufs = Vec::new();
-    for _ in 0..4 {
-        let mut b = Buffer::new(gate_sz + up_sz + down_sz)?;
-        fill_quant(&mut b[..gate_sz], Kind::IQ1M, &mut byte);
-        fill_quant(&mut b[gate_sz..gate_sz + up_sz], Kind::IQ1M, &mut byte);
-        fill_quant(&mut b[gate_sz + up_sz..], Kind::IQ2XXS, &mut byte);
-        exp_bufs.push(b);
-    }
-    let mut sh_g = Buffer::new(Kind::Q5K.bytes(2048)? * 512)?;
-    let mut sh_u = Buffer::new(Kind::Q5K.bytes(2048)? * 512)?;
-    let mut sh_d = Buffer::new(Kind::Q5K.bytes(512)? * 2048)?;
-    fill_quant(&mut sh_g, Kind::Q5K, &mut byte);
-    fill_quant(&mut sh_u, Kind::Q5K, &mut byte);
-    fill_quant(&mut sh_d, Kind::Q5K, &mut byte);
+    // The original quant uses identical gate/up formats. Dynamic 3.5 mixes
+    // different strides and a 32-value shared path with 256-value experts.
+    for (gate_kind, up_kind, shared_kind) in [
+        (Kind::IQ1M, Kind::IQ1M, Kind::Q5K),
+        (Kind::IQ1S, Kind::IQ2XS, Kind::Q8_0),
+        (Kind::IQ2XXS, Kind::IQ2S, Kind::Q8_0),
+    ] {
+        let gate_sz = gate_kind.bytes(2048)? * 512;
+        let up_sz = up_kind.bytes(2048)? * 512;
+        let down_sz = Kind::IQ2XXS.bytes(512)? * 2048;
+        let mut exp_bufs = Vec::new();
+        for _ in 0..4 {
+            let mut b = Buffer::new(gate_sz + up_sz + down_sz)?;
+            fill_quant(&mut b[..gate_sz], gate_kind, &mut byte);
+            fill_quant(&mut b[gate_sz..gate_sz + up_sz], up_kind, &mut byte);
+            fill_quant(&mut b[gate_sz + up_sz..], Kind::IQ2XXS, &mut byte);
+            exp_bufs.push(b);
+        }
+        let mut sh_g = Buffer::new(shared_kind.bytes(2048)? * 512)?;
+        let mut sh_u = Buffer::new(shared_kind.bytes(2048)? * 512)?;
+        let mut sh_d = Buffer::new(shared_kind.bytes(512)? * 2048)?;
+        fill_quant(&mut sh_g, shared_kind, &mut byte);
+        fill_quant(&mut sh_u, shared_kind, &mut byte);
+        fill_quant(&mut sh_d, shared_kind, &mut byte);
 
-    let xs: Vec<Vec<f32>> = (0..3)
-        .map(|_| (0..2048).map(|_| byte() as f32 / 128.0 - 1.0).collect())
-        .collect();
-    let x_refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-    let alphas = [0.6f32, 0.4, 0.75];
-    let assignments = [
-        (0usize, 0usize, 0.35f32),
-        (0, 1, 0.25),
-        (0, 2, 0.40),
-        (1, 0, 0.65),
-        (2, 1, 0.75),
-        (3, 2, 0.60),
-    ];
-    let tasks: Vec<_> = assignments
-        .iter()
-        .map(|&(e, t, w)| MoeExpertTask {
-            buffer: &exp_bufs[e],
-            gate_offset: 0,
-            up_offset: gate_sz,
-            down_offset: gate_sz + up_sz,
-            gate_kind: Kind::IQ1M,
-            up_kind: Kind::IQ1M,
-            down_kind: Kind::IQ2XXS,
-            token: t,
-            weight: w,
-        })
-        .collect();
-    let shared = MoeSharedSpec {
-        gate_buf: &sh_g,
-        up_buf: &sh_u,
-        down_buf: &sh_d,
-        gate_kind: Kind::Q5K,
-        up_kind: Kind::Q5K,
-        down_kind: Kind::Q5K,
-        alphas: &alphas,
-    };
-    let gpu_ys = moe(&x_refs, &tasks, Some(&shared))?;
-    let mut cpu_ys = vec![vec![0.0f32; 2048]; 3];
-    for &(e, t, w) in &assignments {
-        let g = cpu_mv(Kind::IQ1M, &exp_bufs[e][..gate_sz], 512, &xs[t]);
-        let u = cpu_mv(
-            Kind::IQ1M,
-            &exp_bufs[e][gate_sz..gate_sz + up_sz],
-            512,
-            &xs[t],
-        );
-        let h: Vec<f32> = g.into_iter().zip(u).map(|(a, b)| silu(a) * b).collect();
-        let d = cpu_mv(Kind::IQ2XXS, &exp_bufs[e][gate_sz + up_sz..], 2048, &h);
-        for (dst, v) in cpu_ys[t].iter_mut().zip(d) {
-            *dst += w * v;
+        let xs: Vec<Vec<f32>> = (0..3)
+            .map(|_| (0..2048).map(|_| byte() as f32 / 128.0 - 1.0).collect())
+            .collect();
+        let x_refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let alphas = [0.6f32, 0.4, 0.75];
+        let assignments = [
+            (0usize, 0usize, 0.35f32),
+            (0, 1, 0.25),
+            (0, 2, 0.40),
+            (1, 0, 0.65),
+            (2, 1, 0.75),
+            (3, 2, 0.60),
+        ];
+        let tasks: Vec<_> = assignments
+            .iter()
+            .map(|&(e, t, w)| MoeExpertTask {
+                buffer: &exp_bufs[e],
+                gate_offset: 0,
+                up_offset: gate_sz,
+                down_offset: gate_sz + up_sz,
+                gate_kind,
+                up_kind,
+                down_kind: Kind::IQ2XXS,
+                token: t,
+                weight: w,
+            })
+            .collect();
+        let shared = MoeSharedSpec {
+            gate_buf: &sh_g,
+            up_buf: &sh_u,
+            down_buf: &sh_d,
+            gate_kind: shared_kind,
+            up_kind: shared_kind,
+            down_kind: shared_kind,
+            alphas: &alphas,
+        };
+        let gpu_ys = moe(&x_refs, &tasks, Some(&shared))?;
+        let mut cpu_ys = vec![vec![0.0f32; 2048]; 3];
+        for &(e, t, w) in &assignments {
+            let g = cpu_mv(gate_kind, &exp_bufs[e][..gate_sz], 512, &xs[t]);
+            let u = cpu_mv(up_kind, &exp_bufs[e][gate_sz..gate_sz + up_sz], 512, &xs[t]);
+            let h: Vec<f32> = g.into_iter().zip(u).map(|(a, b)| silu(a) * b).collect();
+            let d = cpu_mv(Kind::IQ2XXS, &exp_bufs[e][gate_sz + up_sz..], 2048, &h);
+            for (dst, v) in cpu_ys[t].iter_mut().zip(d) {
+                *dst += w * v;
+            }
         }
-    }
-    for t in 0..3 {
-        let g = cpu_mv(Kind::Q5K, &sh_g, 512, &xs[t]);
-        let u = cpu_mv(Kind::Q5K, &sh_u, 512, &xs[t]);
-        let h: Vec<f32> = g.into_iter().zip(u).map(|(a, b)| silu(a) * b).collect();
-        let d = cpu_mv(Kind::Q5K, &sh_d, 2048, &h);
-        for (dst, v) in cpu_ys[t].iter_mut().zip(d) {
-            *dst += alphas[t] * v;
+        for t in 0..3 {
+            let g = cpu_mv(shared_kind, &sh_g, 512, &xs[t]);
+            let u = cpu_mv(shared_kind, &sh_u, 512, &xs[t]);
+            let h: Vec<f32> = g.into_iter().zip(u).map(|(a, b)| silu(a) * b).collect();
+            let d = cpu_mv(shared_kind, &sh_d, 2048, &h);
+            for (dst, v) in cpu_ys[t].iter_mut().zip(d) {
+                *dst += alphas[t] * v;
+            }
+            assert_close(
+                &format!("fused moe {gate_kind:?}/{up_kind:?} tok {t}"),
+                &cpu_ys[t],
+                &gpu_ys[t],
+                1e-2,
+                0.9999,
+            );
         }
-        assert_close(
-            &format!("fused moe tok {t}"),
-            &cpu_ys[t],
-            &gpu_ys[t],
-            1e-2,
-            0.9999,
-        );
     }
 
     // 2. Fused Mixer (Q8_0 down + Q4K up with inject, and Q8_0 down + Q8_0 up without inject).

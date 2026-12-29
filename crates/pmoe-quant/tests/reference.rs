@@ -20,3 +20,25 @@ fn rows() {
         }
     }
 }
+
+// The first two ordered grid vectors are [-1;8] and [1,-1,...,-1].
+// The final code can be checked independently of the SIMD lookup path.
+#[test]
+fn iq1s_packed_header() {
+    let kind = Kind::parse(19).unwrap();
+    assert_eq!(kind.bytes(256).unwrap(), 50);
+    let mut block = [0u8; 50];
+    block[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // fp16 1.0
+    block[3] = 1;
+    block[6] = 1;
+    block[34..36].copy_from_slice(&0x2000u16.to_le_bytes()); // 5 * (+1/8)
+    block[36..38].copy_from_slice(&0xf000u16.to_le_bytes()); // 15 * (-1/8)
+    let mut row = [0.; 256];
+    kind.decode(&block, &mut row).unwrap();
+    assert_eq!(row[..8], [-4.375; 8]);
+    assert_eq!(row[8], 5.625);
+    assert_eq!(row[9..32], [-4.375; 23]);
+    assert_eq!(row[32], 13.125);
+    assert_eq!(row[33..64], [-16.875; 31]);
+    assert_eq!(row[64..], [-0.875; 192]);
+}

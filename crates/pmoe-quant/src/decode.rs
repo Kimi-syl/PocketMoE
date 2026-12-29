@@ -39,7 +39,6 @@ static S: [[i8; 8]; 1024] = expand(include_bytes!("iq2s.bin"), IQ2);
 static ONE: [[i8; 8]; 2048] = expand(include_bytes!("iq1s.bin"), [-1, 0, 1, 0]);
 // The high nibble selects both the grid page and the +/-1 shift.
 // Fold that adjustment into the table once, outside the hot dot loop.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 static SHIFTED: [[i8; 8]; 4096] = {
     let mut table = [[0; 8]; 4096];
     let mut i = 0;
@@ -107,6 +106,16 @@ fn iq1_scale(b: &[u8]) -> f32 {
 #[inline(always)]
 fn iq_group(k: Kind, b: &[u8], i: usize) -> ([i8; 8], i32) {
     match k {
+        IQ1S => {
+            // Four 8-value grids share one 16-bit header, an odd multiplier
+            // and a signed 1/8 shift. Reuse the expanded IQ1_M codebook.
+            let h = u16at(b, 34 + 2 * (i / 4)) as usize;
+            let page = ((h >> (3 * (i & 3))) & 7) | ((h >> 12) & 8);
+            (
+                SHIFTED[page * 256 + b[2 + i] as usize],
+                1 + 2 * ((h >> 12) & 7) as i32,
+            )
+        }
         IQ1M => {
             let high = (b[32 + i / 2] >> (4 * (i % 2))) as usize;
             let mut v = ONE[(high & 7) * 256 + b[i] as usize];
@@ -210,7 +219,7 @@ impl Kind {
                         }
                     }
                 }
-                IQ1M | IQ2XXS | IQ2XS | IQ2S => {
+                IQ1M | IQ1S | IQ2XXS | IQ2XS | IQ2S => {
                     let d = if self == IQ1M { iq1_scale(b) } else { fp(b, 0) };
                     for i in 0..32 {
                         let (v, s) = iq_group(self, b, i);
@@ -321,7 +330,7 @@ impl<'a> Input<'a> {
                     Q8_0 => return x86::dot_q8(self, row),
                     Q4_0 => return x86::dot_q4(self, row),
                     IQ1M => return x86::dot_iq::<true>(self, row),
-                    IQ2XXS | IQ2XS | IQ2S => return x86::dot_iq::<false>(self, row),
+                    IQ1S | IQ2XXS | IQ2XS | IQ2S => return x86::dot_iq::<false>(self, row),
                     _ => {}
                 }
             }
@@ -334,7 +343,7 @@ impl<'a> Input<'a> {
                     Q8_0 => return arm::dot_q8(self, row),
                     Q4_0 => return arm::dot_q4(self, row),
                     IQ1M => return arm::dot_iq::<true>(self, row),
-                    IQ2XXS | IQ2XS | IQ2S => return arm::dot_iq::<false>(self, row),
+                    IQ1S | IQ2XXS | IQ2XS | IQ2S => return arm::dot_iq::<false>(self, row),
                     _ => {}
                 }
             }
@@ -420,7 +429,7 @@ impl<'a> Input<'a> {
                     }
                     sum -= (fp(b, 2) * scale) * offset as f32;
                 }
-                IQ1M | IQ2XXS | IQ2XS | IQ2S => {
+                IQ1M | IQ1S | IQ2XXS | IQ2XS | IQ2S => {
                     let d = if k == IQ1M { iq1_scale(b) } else { fp(b, 0) };
                     let mut total = 0;
                     for g in 0..32 {

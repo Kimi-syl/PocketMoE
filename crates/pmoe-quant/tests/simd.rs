@@ -12,6 +12,7 @@ fn dot_preserves_scalar_rounding() {
         Kind::Q5K,
         Kind::Q8_0,
         Kind::IQ1M,
+        Kind::IQ1S,
         Kind::IQ2XXS,
         Kind::IQ2XS,
         Kind::IQ2S,

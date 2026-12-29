@@ -12,6 +12,14 @@ on:
         description: 'Compare separate and chained commands with packed Qwen4 and 1-bit PLE'
         type: boolean
         default: false
+      pipeline_model:
+        description: 'First shard for the packed pipeline comparison only'
+        type: choice
+        options:
+          - original
+          - dynamic35-iq1m
+          - dynamic35-iq1s
+        default: original
       quality:
         description: 'Record original and 3-bit logits on the public quality fixtures'
         type: boolean
@@ -49,6 +57,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && (inputs.full_model || inputs.quality || inputs.pipeline)
         env:
           PIPELINE: ${{ inputs.pipeline }}
+          PIPELINE_MODEL: ${{ inputs.pipeline_model }}
           QUALITY: ${{ inputs.quality }}
         timeout-minutes: 35
         run: bash validation/metal-agent.sh

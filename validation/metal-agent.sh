@@ -10,12 +10,30 @@ export PMOE_PACKED="$root/first.gguf" PMOE_PLE="$root/second.gguf" PMOE_DRAFT="$
 export PMOE_CACHE_MIB=1536 PMOE_CHECK_ORACLE=1 PMOE_COMPARE_CPU=1
 fetch() {
     echo "Fetching $1"
-    curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 --speed-limit 100000 --speed-time 60 "$base/$1" -o "$2"
+    curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 --speed-limit 100000 --speed-time 60 "${4:-$base}/$1" -o "$2"
     printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c -
 }
 test "$(df -k "$root" | tail -1 | awk '{print $4}')" -gt 23000000
 fetch MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf "$PMOE_DRAFT" 641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c
-fetch UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf "$PMOE_PACKED" 0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe &
+quant=IQ1_M
+first_base=$base
+digest=0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe
+if [[ "${PIPELINE:-false}" == true && "${QUALITY:-false}" != true ]]; then
+    dynamic=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda
+    case "${PIPELINE_MODEL:-original}" in
+        original) ;;
+        dynamic35-iq1m)
+            first_base=$dynamic
+            digest=f531de246bfa3f7d1a5b4a3c8e5782a6637ca29b50d2cdef93287eb86ca8e83e ;;
+        dynamic35-iq1s)
+            first_base=$dynamic
+            quant=IQ1_S
+            digest=defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053 ;;
+        *) echo "Unknown pipeline_model" >&2; exit 1 ;;
+    esac
+fi
+# All three first shards use the same SHA-256 checked PLE table.
+fetch "UD-$quant/Qwen4-35B-A3B-UD-$quant-00001-of-00002.gguf" "$PMOE_PACKED" "$digest" "$first_base" &
 first_pid=$!
 fetch UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf "$PMOE_PLE" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
 wait "$first_pid"

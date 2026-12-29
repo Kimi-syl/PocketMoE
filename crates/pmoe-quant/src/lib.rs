@@ -34,6 +34,7 @@ pub enum Kind {
     Q5K = 13,
     IQ2XXS = 16,
     IQ2XS = 17,
+    IQ1S = 19,
     IQ4NL = 20,
     IQ2S = 22,
     IQ1M = 29,
@@ -51,6 +52,7 @@ impl Kind {
             13 => Q5K,
             16 => IQ2XXS,
             17 => IQ2XS,
+            19 => IQ1S,
             20 => IQ4NL,
             22 => IQ2S,
             29 => IQ1M,
@@ -70,6 +72,7 @@ impl Kind {
             IQ2XXS => (256, 66),
             IQ2XS => (256, 74),
             IQ2S => (256, 82),
+            IQ1S => (256, 50),
             IQ1M => (256, 56),
         }
     }

@@ -667,10 +667,21 @@ kernel void pmoe_iq2xxs_n(
     }
 }
 
-// ---------- IQ2_XS (kind == 17) & IQ2_S (kind == 22) ----------
+// ---------- IQ2_XS (17), IQ1_S (19) and IQ2_S (22) ----------
 
 inline void iq2_other_weights(device const uchar *b, constant char *table, uint kind,
                               uint lane, thread int4 &t0, thread int4 &t1, thread int &mult) {
+    if (kind == 19) {
+        uint h = word16(b + 34 + 2 * (lane / 4));
+        uint page = (h >> (3 * (lane & 3))) & 7;
+        uint index = 1792 + 256 * page + uint(b[2 + lane]);
+        constant char4 *grid = (constant char4 *)(table + 8 * index);
+        int delta = (h & 0x8000) ? -1 : 1;
+        t0 = int4(grid[0]) * 8 + delta;
+        t1 = int4(grid[1]) * 8 + delta;
+        mult = int(1 + 2 * ((h >> 12) & 7));
+        return;
+    }
     uint code, mask, group;
     if (kind == 17) {
         uint data = word16(b + 2 + 2 * lane);
@@ -704,7 +715,7 @@ kernel void pmoe_iq2_other(
     uint row = tid / 32, lane = uint(simdLane);
     if (row >= p.rows) return;
     device const uchar *base = weights + p.offset + row * p.stride;
-    uint length = (p.kind == 17) ? 74 : 82;
+    uint length = p.kind == 19 ? 50 : (p.kind == 17 ? 74 : 82);
     float4 total = 0.0f;
     uint blocks = p.cols / 256;
     for (uint i = 0; i < blocks; ++i) {
