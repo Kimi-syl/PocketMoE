@@ -21,7 +21,10 @@ pub struct Sequence {
     tokens: Vec<u32>,
     pages: Vec<Arc<Vec<u8>>>,
     dirty: Vec<bool>,
-    state: pmoe_metal::FloatBuffer,
+    // Thirty live Delta states, then PLE. Checkpoints always use this order.
+    state: Vec<pmoe_metal::FloatBuffer>,
+    // One spare is reused by every layer. It is never included in a checkpoint.
+    spare: Option<pmoe_metal::FloatBuffer>,
     hashes: Vec<[u8; 32]>,
     pub next_greedy: Option<u32>,
 }
@@ -36,7 +39,13 @@ impl Sequence {
             tokens: vec![],
             pages: vec![],
             dirty: vec![],
-            state: pmoe_metal::FloatBuffer::zeros(STATE)?,
+            state: (0..30)
+                .map(|_| pmoe_metal::FloatBuffer::zeros(DELTA + CONV))
+                .chain(std::iter::once_with(|| pmoe_metal::FloatBuffer::zeros(PLE)))
+                .collect::<Result<_>>()?,
+            spare: pmoe_metal::active()
+                .then(|| pmoe_metal::FloatBuffer::zeros(DELTA + CONV))
+                .transpose()?,
             hashes: vec![],
             next_greedy: None,
         })
@@ -66,10 +75,12 @@ impl Sequence {
         self.hashes.clear();
         self.next_greedy = None;
         self.tokens.clear();
-        self.state.fill(0.);
+        for state in &mut self.state {
+            state.fill(0.);
+        }
     }
     pub fn allocated(&self) -> usize {
-        self.state.len() * 4 + self.pages.len() * PAGE
+        (STATE + self.spare.as_ref().map_or(0, |s| s.len())) * 4 + self.pages.len() * PAGE
     }
     pub fn commit_token(&mut self, id: u32) -> Result<()> {
         ensure!(
@@ -95,11 +106,16 @@ impl Sequence {
     }
     pub fn snapshot_state(&self, dst: &mut Vec<f32>) {
         dst.clear();
-        dst.extend_from_slice(&self.state);
+        dst.reserve(STATE);
+        for state in &self.state {
+            dst.extend_from_slice(state);
+        }
     }
     pub fn restore_state(&mut self, src: &[f32]) {
-        assert_eq!(src.len(), self.state.len());
-        self.state.copy_from_slice(src);
+        assert_eq!(src.len(), STATE);
+        for (state, block) in self.state.iter_mut().zip(src.chunks(DELTA + CONV)) {
+            state.copy_from_slice(block);
+        }
     }
     /// Roll back KV/indexer pages and token history from `written_end` to `new_pos`.
     /// Callers must separately restore recurrent state to `new_pos`.
@@ -128,19 +144,15 @@ impl Sequence {
     }
     pub fn delta(&mut self, i: usize) -> (&mut [f32], &mut [f32]) {
         assert!(i < 30);
-        let at = i * (DELTA + CONV);
-        self.state[at..at + DELTA + CONV].split_at_mut(DELTA)
+        self.state[i].split_at_mut(DELTA)
     }
-    pub fn delta_offsets(i: usize) -> (usize, usize) {
+    pub fn delta_update(&mut self, i: usize) -> Option<pmoe_metal::DeltaUpdate<'_>> {
         assert!(i < 30);
-        let at = i * (DELTA + CONV);
-        (at, at + DELTA)
-    }
-    pub fn state_buffer(&mut self) -> &mut pmoe_metal::FloatBuffer {
-        &mut self.state
+        let staged = self.spare.as_mut()?;
+        Some(pmoe_metal::DeltaUpdate::new(&mut self.state[i], staged))
     }
     pub fn ple(&mut self) -> &mut [f32] {
-        &mut self.state[STATE - PLE..]
+        &mut self.state[30]
     }
     fn offset(layer: usize, t: usize) -> usize {
         assert!(layer < 10);

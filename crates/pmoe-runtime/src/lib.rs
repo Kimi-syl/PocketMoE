@@ -352,13 +352,12 @@ impl Model {
                 let chain = if chained && i > 0 && b <= 8 {
                     if let Some(next_layer) = layers.get(i + 1) {
                         match &next_layer.attn {
-                            Attention::Delta(nd) if seq.state_buffer().is_shared() => {
+                            Attention::Delta(nd) => {
+                                let next_slot = (i + 1) - (i + 1) / 4;
                                 if let Some(next_delta) =
                                     nd.metal_layer(&next_layer.attn_mix, &next_layer.ffn_mix)
+                                    && let Some(state) = seq.delta_update(next_slot)
                                 {
-                                    let next_slot = (i + 1) - (i + 1) / 4;
-                                    let (state_offset, hist_offset) =
-                                        Sequence::delta_offsets(next_slot);
                                     let next_next = if prefetch {
                                         layers.get(i + 2).map(|l| &l.moe)
                                     } else {
@@ -370,9 +369,7 @@ impl Model {
                                         .collect();
                                     ChainNext::Delta {
                                         next_delta,
-                                        state: seq.state_buffer(),
-                                        state_offset,
-                                        hist_offset,
+                                        state,
                                         routers,
                                         save_replay: trace.is_some(),
                                     }
@@ -390,7 +387,6 @@ impl Model {
                                     ChainNext::None
                                 }
                             }
-                            _ => ChainNext::None,
                         }
                     } else if want_head_logits && b <= 4 {
                         if let Some(next_mix) = head.metal() {

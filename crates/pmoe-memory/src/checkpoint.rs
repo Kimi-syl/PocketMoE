@@ -92,7 +92,7 @@ impl Checkpoint {
             buf.extend(id.to_le_bytes());
         }
         write(&buf)?;
-        for block in seq.state.chunks(1 << 18) {
+        for block in seq.state.iter().flat_map(|s| s.chunks(1 << 18)) {
             buf.clear();
             for val in block {
                 buf.extend(val.to_le_bytes());
@@ -165,7 +165,7 @@ impl Checkpoint {
             ensure!(id < 248320, "token outside Qwen4 vocabulary");
             seq.tokens.push(id);
         }
-        for block in seq.state.chunks_mut(1 << 18) {
+        for block in seq.state.iter_mut().flat_map(|s| s.chunks_mut(1 << 18)) {
             let data = &mut buf[..block.len() * 4];
             f.read_exact(data)?;
             h.update(data);

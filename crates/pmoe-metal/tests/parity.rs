@@ -823,18 +823,33 @@ fn fused_delta_layer_matches_cpu() -> Result<()> {
     ];
     let silu = |x: f32| x / (1.0 + (-x).exp());
     let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
-    let streams: Vec<Vec<f32>> = (0..4)
+    let streams: Vec<Vec<f32>> = (0..8)
         .map(|_| (0..8192).map(|_| byte() as f32 / 128.0 - 1.0).collect())
         .collect();
+    let mut staged = FloatBuffer::zeros(pmoe_metal::DELTA_FLOATS)?;
     let init_state: Vec<f32> = (0..32 * 128 * 128 + 3 * 8192)
         .map(|_| (byte() as f32 / 128.0 - 1.0) * 0.1)
         .collect();
 
-    for n in [1usize, 3] {
+    for n in [1usize, 2, 3, 5, 8] {
         let xs: Vec<&[f32]> = streams[..n].iter().map(Vec::as_slice).collect();
         let mut gpu_state = FloatBuffer::from_slice(&init_state)?;
-        let gpu_res = delta_layer.run(&xs, &mut gpu_state, 0, 32 * 128 * 128, &routers, n > 1)?;
+        staged.fill(f32::NAN);
+        let gpu_res = delta_layer.run(
+            &xs,
+            pmoe_metal::DeltaUpdate::new(&mut gpu_state, &mut staged),
+            &routers,
+            n > 1,
+        )?;
 
+        assert_eq!(
+            &*staged, &init_state,
+            "committed state was modified in place"
+        );
+        assert!(
+            gpu_state.iter().all(|x| x.is_finite()),
+            "incomplete staged state"
+        );
         // Reference: separate Metal mixer/projections + CPU Delta::step_state.
         let mut cpu_state = init_state.clone();
         let attn_projs = [
@@ -1015,9 +1030,7 @@ fn fused_delta_layer_matches_cpu() -> Result<()> {
                 } else {
                     std::hint::black_box(delta_layer.run(
                         &xs,
-                        &mut gpu_state,
-                        0,
-                        32 * 128 * 128,
+                        pmoe_metal::DeltaUpdate::new(&mut gpu_state, &mut staged),
                         &routers,
                         false,
                     )?);
@@ -1185,6 +1198,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
     let inj_v: Vec<Vec<f32>> = (0..3)
         .map(|_| (0..4).map(|_| 0.5 + (byte() as f32 / 255.0)).collect())
         .collect();
+    let mut staged = FloatBuffer::zeros(pmoe_metal::DELTA_FLOATS)?;
     let init_state: Vec<f32> = (0..32 * 128 * 128 + 3 * 8192)
         .map(|_| (byte() as f32 / 128.0 - 1.0) * 0.1)
         .collect();
@@ -1234,9 +1248,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
         let mut ref_state = FloatBuffer::from_slice(&init_state)?;
         let ref_delta = delta_layer.run(
             &ref_post_refs,
-            &mut ref_state,
-            0,
-            32 * 128 * 128,
+            pmoe_metal::DeltaUpdate::new(&mut ref_state, &mut staged),
             &routers,
             n > 1,
         )?;
@@ -1249,9 +1261,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
             &inj,
             &hs,
             &delta_layer,
-            &mut chained_state,
-            0,
-            32 * 128 * 128,
+            pmoe_metal::DeltaUpdate::new(&mut chained_state, &mut staged),
             &routers,
             true,
             n > 1,
@@ -1352,9 +1362,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
                     let tr: Vec<&[f32]> = tmp.iter().map(Vec::as_slice).collect();
                     std::hint::black_box(delta_layer.run(
                         &tr,
-                        &mut ref_state,
-                        0,
-                        32 * 128 * 128,
+                        pmoe_metal::DeltaUpdate::new(&mut ref_state, &mut staged),
                         &routers,
                         false,
                     )?);
@@ -1366,9 +1374,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
                         &inj,
                         &hs,
                         &delta_layer,
-                        &mut chained_state,
-                        0,
-                        32 * 128 * 128,
+                        pmoe_metal::DeltaUpdate::new(&mut chained_state, &mut staged),
                         &routers,
                         true,
                         false,

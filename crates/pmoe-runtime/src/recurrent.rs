@@ -156,7 +156,7 @@ impl Delta {
         Vec<Vec<f32>>,
         Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
     )> {
-        if hs.len() > 8 || !seq.state_buffer().is_shared() {
+        if hs.len() > 8 {
             return None;
         }
         let layer = self.metal_layer(attn_mix, ffn_mix)?;
@@ -164,18 +164,11 @@ impl Delta {
             .chain(next)
             .map(crate::Moe::router_projection)
             .collect();
-        let (state_offset, hist_offset) = Sequence::delta_offsets(slot);
+
         let refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
         let save_replay = replays.is_some();
         let result = layer
-            .run(
-                &refs,
-                seq.state_buffer(),
-                state_offset,
-                hist_offset,
-                &routers,
-                save_replay,
-            )
+            .run(&refs, seq.delta_update(slot)?, &routers, save_replay)
             .ok()?;
         for (dst, src) in hs.iter_mut().zip(result.hs) {
             *dst = src;

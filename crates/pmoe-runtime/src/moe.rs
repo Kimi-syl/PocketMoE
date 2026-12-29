@@ -362,9 +362,7 @@ pub(crate) enum ChainNext<'a> {
     None,
     Delta {
         next_delta: pmoe_metal::DeltaLayer<'a>,
-        state: &'a mut pmoe_metal::FloatBuffer,
-        state_offset: usize,
-        hist_offset: usize,
+        state: pmoe_metal::DeltaUpdate<'a>,
         routers: Vec<pmoe_metal::Projection<'a>>,
         save_replay: bool,
     },
@@ -787,8 +785,6 @@ impl Moe {
                     ChainNext::Delta {
                         next_delta,
                         state,
-                        state_offset,
-                        hist_offset,
                         routers,
                         save_replay,
                     } => {
@@ -800,8 +796,6 @@ impl Moe {
                             &hs_refs,
                             &next_delta,
                             state,
-                            state_offset,
-                            hist_offset,
                             &routers,
                             true,
                             save_replay,

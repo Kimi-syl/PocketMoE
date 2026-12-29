@@ -548,6 +548,52 @@ impl Mixer<'_> {
 }
 
 /// Fused DeltaNet layer specification: executes attn_mix -> [qkvz, ba] ->
+/// One DeltaNet layer's FP32 matrix followed by three raw convolution rows.
+pub const DELTA_FLOATS: usize = 32 * 128 * 128 + 3 * 8192;
+
+/// Both buffers must stay alive until the command has completed. A GPU error
+/// can occur after any kernel. The old state is read only and CPU recovery
+/// can safely reuse it. Publication is a pointer swap, never a 2 MiB copy.
+pub struct DeltaUpdate<'a> {
+    live: &'a mut FloatBuffer,
+    staged: &'a mut FloatBuffer,
+}
+impl<'a> DeltaUpdate<'a> {
+    pub fn new(live: &'a mut FloatBuffer, staged: &'a mut FloatBuffer) -> Self {
+        Self { live, staged }
+    }
+
+    #[cfg(any(test, all(feature = "metal", target_vendor = "apple")))]
+    fn execute<T>(self, f: impl FnOnce(&FloatBuffer, &mut FloatBuffer) -> Result<T>) -> Result<T> {
+        let result = f(self.live, self.staged)?;
+        std::mem::swap(self.live, self.staged);
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn delta_failure_does_not_publish_partial_writes() -> Result<()> {
+    let mut live = FloatBuffer::from_slice(&[2., 3., 7.])?;
+    let mut scratch = FloatBuffer::zeros(3)?;
+    let fail: Result<()> = DeltaUpdate::new(&mut live, &mut scratch).execute(|old, dst| {
+        dst[0] = old[0] + 1.;
+        dst[2] = 0.;
+        anyhow::bail!("command failed after writing part of the state")
+    });
+    assert!(fail.is_err());
+    assert_eq!(&*live, &[2., 3., 7.]);
+    DeltaUpdate::new(&mut live, &mut scratch).execute(|old, dst| {
+        for (d, s) in dst.iter_mut().zip(old.iter()) {
+            *d = *s + 1.;
+        }
+        Ok(())
+    })?;
+    assert_eq!(&*live, &[3., 4., 8.]);
+    assert_eq!(&*scratch, &[2., 3., 7.]);
+    Ok(())
+}
+
 /// DeltaNet recurrent state step (conv1d + qk norm + 32x128x128 recurrence +
 /// RMSNorm/SiLU gate) -> ssm_out -> residual -> ffn_mix -> routers in ONE
 /// Metal command buffer without CPU readbacks or intermediate waits.
@@ -575,9 +621,7 @@ impl DeltaLayer<'_> {
     fn validate(
         &self,
         xs: &[&[f32]],
-        state: &FloatBuffer,
-        state_offset: usize,
-        hist_offset: usize,
+        state: &DeltaUpdate<'_>,
         projections: &[Projection<'_>],
     ) -> Result<()> {
         ensure!(
@@ -585,11 +629,12 @@ impl DeltaLayer<'_> {
                 && !xs.is_empty()
                 && xs.len() <= 8
                 && xs.iter().all(|x| x.len() == 8192)
-                && state.is_shared()
+                && state.live.is_shared()
+                && state.staged.is_shared()
                 && self.params.is_shared()
                 && self.params.len() == 32960
-                && state_offset + 32 * 128 * 128 <= state.len()
-                && hist_offset + 3 * 8192 <= state.len()
+                && state.live.len() == DELTA_FLOATS
+                && state.staged.len() == DELTA_FLOATS
                 && self.attn_mix.gamma.len() == 8192 * 4
                 && self.attn_mix.down_kind == Kind::Q8_0
                 && self.attn_mix.down_rows == 260
@@ -632,37 +677,22 @@ impl DeltaLayer<'_> {
     pub fn run(
         &self,
         xs: &[&[f32]],
-        state: &mut FloatBuffer,
-        state_offset: usize,
-        hist_offset: usize,
+        state: DeltaUpdate<'_>,
         projections: &[Projection<'_>],
         save_replay: bool,
     ) -> Result<DeltaLayerResult> {
-        self.validate(xs, state, state_offset, hist_offset, projections)?;
+        self.validate(xs, &state, projections)?;
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         {
-            measured(|| {
-                apple::dispatch_delta_layer(
-                    self,
-                    xs,
-                    state,
-                    state_offset,
-                    hist_offset,
-                    projections,
-                    save_replay,
-                )
+            state.execute(|live, staged| {
+                measured(|| {
+                    apple::dispatch_delta_layer(self, xs, live, staged, projections, save_replay)
+                })
             })
         }
         #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
         {
-            let _ = (
-                xs,
-                state,
-                state_offset,
-                hist_offset,
-                projections,
-                save_replay,
-            );
+            let _ = (xs, state, projections, save_replay);
             anyhow::bail!("no Metal device")
         }
     }
@@ -677,9 +707,7 @@ pub fn moe_and_delta(
     ffn_inject: &[&[f32]],
     hs: &[&[f32]],
     next_delta: &DeltaLayer<'_>,
-    state: &mut FloatBuffer,
-    state_offset: usize,
-    hist_offset: usize,
+    state: DeltaUpdate<'_>,
     projections: &[Projection<'_>],
     save_post_hs: bool,
     save_replay: bool,
@@ -691,24 +719,25 @@ pub fn moe_and_delta(
             && ffn_inject.iter().all(|g| g.len() == 4),
         "invalid Metal moe_and_delta inputs"
     );
-    next_delta.validate(hs, state, state_offset, hist_offset, projections)?;
+    next_delta.validate(hs, &state, projections)?;
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        measured(|| {
-            apple::dispatch_moe_and_delta(
-                moe_xs,
-                tasks,
-                shared,
-                ffn_inject,
-                hs,
-                next_delta,
-                state,
-                state_offset,
-                hist_offset,
-                projections,
-                save_post_hs,
-                save_replay,
-            )
+        state.execute(|live, staged| {
+            measured(|| {
+                apple::dispatch_moe_and_delta(
+                    moe_xs,
+                    tasks,
+                    shared,
+                    ffn_inject,
+                    hs,
+                    next_delta,
+                    live,
+                    staged,
+                    projections,
+                    save_post_hs,
+                    save_replay,
+                )
+            })
         })
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
@@ -721,8 +750,6 @@ pub fn moe_and_delta(
             hs,
             next_delta,
             state,
-            state_offset,
-            hist_offset,
             projections,
             save_post_hs,
             save_replay,
