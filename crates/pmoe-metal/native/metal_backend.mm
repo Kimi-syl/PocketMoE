@@ -160,36 +160,36 @@ void encodeProjection(
     const Params &p)
 {
     id<MTLComputePipelineState> pso = nil;
-    bool fourRow = false;
+    size_t rowsPerSg = 1;
     bool needsGrid = false;
     const bool single = (p.tokens == 1);
     const bool smallRows = single && (p.rows <= 512);
     switch (p.kind) {
         case 0:
             pso = single ? (smallRows ? psoF32_1row : psoF32_1) : psoF32_n;
-            fourRow = single && !smallRows;
+            rowsPerSg = (single && !smallRows) ? 4 : 1;
             break;
         case 30:
             pso = single ? (smallRows ? psoBF16_1row : psoBF16_1) : psoBF16_n;
-            fourRow = single && !smallRows;
+            rowsPerSg = (single && !smallRows) ? 4 : 1;
             break;
         case 8:
             pso = single ? (smallRows ? psoQ8_1row : psoQ8_1) : psoQ8_n;
-            fourRow = single && !smallRows;
+            rowsPerSg = single ? (smallRows ? 1 : 4) : 2;
             break;
         case 12:
             pso = (single && p.rows > 260) ? psoQ4K_1 : psoQ4K_n;
-            fourRow = single && p.rows > 260;
+            rowsPerSg = (single && p.rows > 260) ? 4 : 2;
             break;
         case 13:
             pso = (single && p.rows > 260) ? psoQ5K_1 : psoQ5K_n;
-            fourRow = single && p.rows > 260;
+            rowsPerSg = (single && p.rows > 260) ? 4 : 2;
             break;
-        case 29: pso = single ? psoIQ1M_1   : psoIQ1M_n;   fourRow = single; needsGrid = true; break;
-        case 19: pso = single ? psoIQ1S_1   : psoIQ1S_n;   fourRow = single; needsGrid = true; break;
-        case 16: pso = single ? psoIQ2XXS_1 : psoIQ2XXS_n; fourRow = single; needsGrid = true; break;
-        case 17: pso = single ? psoIQ2XS_1  : psoIQ2XS_n;  fourRow = single; needsGrid = true; break;
-        default: pso = single ? psoIQ2S_1   : psoIQ2S_n;   fourRow = single; needsGrid = true; break;
+        case 29: pso = single ? psoIQ1M_1   : psoIQ1M_n;   rowsPerSg = single ? 4 : 2; needsGrid = true; break;
+        case 19: pso = single ? psoIQ1S_1   : psoIQ1S_n;   rowsPerSg = single ? 4 : 2; needsGrid = true; break;
+        case 16: pso = single ? psoIQ2XXS_1 : psoIQ2XXS_n; rowsPerSg = single ? 4 : 2; needsGrid = true; break;
+        case 17: pso = single ? psoIQ2XS_1  : psoIQ2XS_n;  rowsPerSg = single ? 4 : 2; needsGrid = true; break;
+        default: pso = single ? psoIQ2S_1   : psoIQ2S_n;   rowsPerSg = single ? 4 : 2; needsGrid = true; break;
     }
     [encoder setComputePipelineState:pso];
     [encoder setBuffer:weights offset:0 atIndex:0];
@@ -198,7 +198,7 @@ void encodeProjection(
     [encoder setBuffer:outBuf offset:outOff atIndex:3];
     if (needsGrid) [encoder setBuffer:grids offset:0 atIndex:4];
     [encoder setBytes:&p length:sizeof(p) atIndex:5];
-    size_t groups = fourRow ? ((size_t(p.rows) + 3) / 4) : size_t(p.rows);
+    size_t groups = (size_t(p.rows) + rowsPerSg - 1) / rowsPerSg;
     size_t threads = groups * 32;
     size_t tg = std::min<size_t>(128, threads);
     [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)

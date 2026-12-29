@@ -271,7 +271,7 @@ pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
                     Kind::F32 => 16,
                     Kind::BF16 => 8,
                     Kind::Q4K | Kind::Q5K => 4,
-                    _ => 1,
+                    _ => 2,
                 })
                 && !j.x.is_empty()
                 && j.x.len() <= 10240
