@@ -38,6 +38,17 @@ void pmoe_close(PmoeHandle *handle); /* after all callers have returned */
 void pmoe_stop(const PmoeHandle *handle); /* safe from a second thread */
 int32_t pmoe_run(const PmoeHandle *handle, const uint8_t *prompt, size_t len,
     uint32_t max_tokens, uint32_t flags, PmoeEmit emit, void *user, PmoeStats *out);
+/* Last successful run. GPU counters are sampled on the shared device queue.
+   Dispatch time includes GPU execution. Expert time includes ready waits. */
+typedef struct {
+    uint64_t prefill_commands, prefill_gpu_us, decode_commands, decode_gpu_us;
+    uint64_t decode_dispatch_us, decode_attention_us, decode_expert_us, decode_ready_us;
+    uint64_t failures;
+} PmoeProfile;
+int32_t pmoe_profile(const PmoeHandle *handle, PmoeProfile *out);
+const char *pmoe_gpu_diagnostic(void); /* last device failure, borrowed like pmoe_error */
+void pmoe_set_background(uint32_t background); /* process-wide, no session lock */
+/* Layer counts cover decode only, reset after each prompt. */
 int32_t pmoe_layer(const PmoeHandle *handle, uint32_t layer, PmoeLayer *out);
 int32_t pmoe_checkpoint(const PmoeHandle *handle);
 int32_t pmoe_restore(const PmoeHandle *handle);

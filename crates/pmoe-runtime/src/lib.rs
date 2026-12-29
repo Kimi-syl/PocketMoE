@@ -14,7 +14,10 @@ use moe::{Mixer, Moe, combine};
 use pmoe_cache::Ring;
 use pmoe_format::Archive;
 pub use pmoe_memory::{MAX_CTX, Sequence};
-pub use pmoe_metal::{activate as enable_metal, active as using_metal};
+pub use pmoe_metal::{
+    Counters as GpuCounters, activate as enable_metal, active as using_metal,
+    last_error as last_gpu_error, set_background,
+};
 use recurrent::{Delta, DeltaReplay, Ple};
 use std::{path::Path, time::Instant};
 
@@ -30,6 +33,9 @@ pub struct LayerMetrics {
     pub requests: u64,
     pub free_bytes: usize,
     pub metal_us: u64,
+    pub attention_us: u64,
+    pub expert_us: u64,
+    pub ready_us: u64,
     pub layer: usize,
     pub read_us: u64,
     pub cache_hits: usize,
@@ -137,7 +143,7 @@ impl Model {
             .decode(&self.arch.row(name, id as usize)?, &mut x)?;
         let mut h = x.repeat(4);
         self.metrics.clear();
-        let failures = pmoe_metal::failures();
+
         let (ple_prev, ple_older) = self.ple.history_pair(seq.tokens());
         let ple_ref = &self.ple;
         let layers = &self.layers;
@@ -169,16 +175,19 @@ impl Model {
                     Attention::Sparse(a) => a.forward(&mixed, seq, i / 4)?,
                 };
                 combine(&mut h, &y, &inject);
+                metrics.attention_us = start.elapsed().as_micros() as u64;
                 let next = if prefetch {
                     layers.get(i + 1).map(|l| &l.moe)
                 } else {
                     None
                 };
                 let (input, inject, pre_logits) = l.ffn_mix.mix_for_moe(&h, &l.moe, next);
+                let expert_start = Instant::now();
                 let y = l
                     .moe
                     .forward_with_logits(&input, ring, next, pre_logits, &mut metrics)?;
                 combine(&mut h, &y, &inject);
+                metrics.expert_us = expert_start.elapsed().as_micros() as u64;
                 metrics.total_us = start.elapsed().as_micros() as u64;
                 metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
                 #[cfg(target_os = "ios")]
@@ -193,6 +202,9 @@ impl Model {
                 total.requests += metrics.requests;
                 total.free_bytes = metrics.free_bytes;
                 total.total_us += metrics.total_us;
+                total.attention_us += metrics.attention_us;
+                total.expert_us += metrics.expert_us;
+                total.ready_us += metrics.ready_us;
                 total.read_us += metrics.read_us;
                 total.metal_us += metrics.metal_us;
                 total.cache_hits += metrics.cache_hits;
@@ -203,10 +215,7 @@ impl Model {
             }
             Ok(())
         })?;
-        ensure!(
-            pmoe_metal::failures() == failures,
-            "Metal matrix dispatch failed"
-        );
+
         seq.commit_token(id)?;
         if !logits {
             return Ok(vec![]);
@@ -216,13 +225,7 @@ impl Model {
         Ok(scores)
     }
     pub fn logits_for(&self, h: &[f32]) -> Result<Vec<f32>> {
-        let failures = pmoe_metal::failures();
-        let scores = self.output.mv(&self.head.mix(h).0);
-        ensure!(
-            pmoe_metal::failures() == failures,
-            "Metal output dispatch failed"
-        );
-        Ok(scores)
+        Ok(self.output.mv(&self.head.mix(h).0))
     }
     /// Run a batch of tokens (`ids.len() >= 1`) through all 40 layers together,
     /// deduplicating MoE expert reads per layer. When `trace` is `Some`, records
@@ -259,7 +262,7 @@ impl Model {
             hs.push(x.repeat(4));
         }
         self.metrics.clear();
-        let failures = pmoe_metal::failures();
+
         let (ple_prev, ple_older) = self.ple.history_pair(seq.tokens());
         let ple_ref = &self.ple;
         let layers = &self.layers;
@@ -302,6 +305,7 @@ impl Model {
                 for ((h, y), inj) in hs.iter_mut().zip(&attn_ys).zip(&attn_injects) {
                     combine(h, y, inj);
                 }
+                metrics.attention_us = start.elapsed().as_micros() as u64;
                 let next = if prefetch {
                     layers.get(i + 1).map(|l| &l.moe)
                 } else {
@@ -309,6 +313,7 @@ impl Model {
                 };
                 let (ffn_inputs, ffn_injects, pre_logits) =
                     l.ffn_mix.mix_for_moe_batch(&hs, &l.moe, next);
+                let expert_start = Instant::now();
                 let moe_ys = l.moe.forward_batch_with_logits(
                     &ffn_inputs,
                     ring,
@@ -319,6 +324,7 @@ impl Model {
                 for ((h, y), inj) in hs.iter_mut().zip(&moe_ys).zip(&ffn_injects) {
                     combine(h, y, inj);
                 }
+                metrics.expert_us = expert_start.elapsed().as_micros() as u64;
                 metrics.total_us = start.elapsed().as_micros() as u64;
                 metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
                 #[cfg(target_os = "ios")]
@@ -333,6 +339,9 @@ impl Model {
                 total.requests += metrics.requests;
                 total.free_bytes = metrics.free_bytes;
                 total.total_us += metrics.total_us;
+                total.attention_us += metrics.attention_us;
+                total.expert_us += metrics.expert_us;
+                total.ready_us += metrics.ready_us;
                 total.read_us += metrics.read_us;
                 total.metal_us += metrics.metal_us;
                 total.cache_hits += metrics.cache_hits;
@@ -343,10 +352,7 @@ impl Model {
             }
             Ok(())
         })?;
-        ensure!(
-            pmoe_metal::failures() == failures,
-            "Metal matrix dispatch failed"
-        );
+
         seq.commit_tokens(ids)?;
         Ok(hs)
     }

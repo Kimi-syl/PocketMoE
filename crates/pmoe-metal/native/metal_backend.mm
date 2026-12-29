@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <mutex>
 #include "shader_bytes.h"
 
@@ -60,6 +61,42 @@ id<MTLBuffer> grids, activation, scales, output;
 id<MTLBuffer> moeGate, moeUp, moeMidQ, moeMidD, moeDown;
 id<MTLBuffer> mixIn, mixNorm, moeMeta;
 std::mutex lock;
+// Each synchronous call reports on the submitting thread, including Rayon workers.
+thread_local char lastError[512] = {};
+// Keep lifecycle notifications independent of the (much longer) encoding and
+// readback lock. At most one command is in flight on the shared scratch arena.
+std::mutex submission;
+bool paused = false;
+id<MTLCommandBuffer> pending;
+
+bool finish(id<MTLCommandBuffer> command, const char *operation, uint64_t *ns) {
+    {
+        std::lock_guard<std::mutex> guard(submission);
+        if (paused) {
+            std::snprintf(lastError, sizeof(lastError), "%s paused before commit", operation);
+            return false;
+        }
+        [command commit];
+        pending = command;
+    }
+    [command waitUntilCompleted];
+    {
+        std::lock_guard<std::mutex> guard(submission);
+        pending = nil;
+    }
+    if (command.status != MTLCommandBufferStatusCompleted) {
+        NSError *error = command.error;
+        std::snprintf(lastError, sizeof(lastError),
+                      "%s status=%ld domain=%s code=%ld reason=%s", operation,
+                      long(command.status), error.domain.UTF8String ?: "unknown",
+                      long(error.code), error.localizedDescription.UTF8String ?: "unknown");
+        NSLog(@"PocketMoE %s", lastError);
+        return false;
+    }
+    *ns = command.GPUEndTime > command.GPUStartTime
+        ? uint64_t((command.GPUEndTime - command.GPUStartTime) * 1.e9) : 0;
+    return true;
+}
 
 constexpr size_t align256(size_t n) { return (n + 255) & ~size_t(255); }
 
@@ -109,6 +146,24 @@ void encodeProjection(
     [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)
        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
 }
+}
+
+extern "C" void pm_gpu_background(bool background) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> committed = nil;
+        {
+            std::lock_guard<std::mutex> guard(submission);
+            paused = background;
+            if (background) committed = pending;
+        }
+        if (committed && committed.status == MTLCommandBufferStatusCommitted) {
+            [committed waitUntilScheduled];
+        }
+    }
+}
+
+extern "C" const char *pm_gpu_error() {
+    return lastError[0] ? lastError : "Metal descriptor or encoder unavailable";
 }
 
 extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
@@ -180,6 +235,7 @@ extern "C" void pm_gpu_free(void *handle) {
 
 extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
     @autoreleasepool {
+        lastError[0] = 0;
         std::lock_guard<std::mutex> guard(lock);
         if (!count || count > 128) return false;
         size_t qCursor = 0, dCursor = 0, oCursor = 0, offsets[128] = {};
@@ -229,11 +285,7 @@ extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
             oCursor += align256(oBytes);
         }
         [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted) return false;
-        *ns = command.GPUEndTime > command.GPUStartTime
-            ? uint64_t((command.GPUEndTime - command.GPUStartTime) * 1.e9) : 0;
+        if (!finish(command, "projection", ns)) return false;
         for (size_t i = 0; i < count; ++i) {
             std::memcpy(jobs[i].result, (char *)output.contents + offsets[i], jobs[i].rows * sizeof(float));
         }
@@ -249,6 +301,7 @@ extern "C" bool pm_gpu_moe(
     float *out, uint64_t *ns)
 {
     @autoreleasepool {
+        lastError[0] = 0;
         std::lock_guard<std::mutex> guard(lock);
         if (!tokenCount || tokenCount > 8 || !taskCount || taskCount > 64) return false;
         if (inCols != 2048 || hiddenRows != 512 || outRows != 2048) return false;
@@ -406,11 +459,7 @@ extern "C" bool pm_gpu_moe(
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted) return false;
-        *ns = command.GPUEndTime > command.GPUStartTime
-            ? uint64_t((command.GPUEndTime - command.GPUStartTime) * 1.e9) : 0;
+        if (!finish(command, "moe", ns)) return false;
         std::memcpy(out, output.contents, tokenCount * downBytes);
         return true;
     }
@@ -428,6 +477,7 @@ extern "C" bool pm_gpu_mixer(
     uint64_t *ns)
 {
     @autoreleasepool {
+        lastError[0] = 0;
         std::lock_guard<std::mutex> guard(lock);
         if (!tokenCount || tokenCount > 8) return false;
         if (downKind != 8 || (downRows != 256 && downRows != 260)) return false;
@@ -537,11 +587,7 @@ extern "C" bool pm_gpu_mixer(
         }
 
         [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted) return false;
-        *ns = command.GPUEndTime > command.GPUStartTime
-            ? uint64_t((command.GPUEndTime - command.GPUStartTime) * 1.e9) : 0;
+        if (!finish(command, "mixer", ns)) return false;
         std::memcpy(mixedOut, output.contents, tokenCount * 2048 * sizeof(float));
         if (hasInject && injectOut) {
             std::memcpy(injectOut, (char *)output.contents + injectByteOffset, tokenCount * 4 * sizeof(float));

@@ -1,6 +1,6 @@
 //! C entry points. See include/pocketmoe.h for pointer lifetime and threading rules.
 use anyhow::{Context, Result, ensure};
-use pmoe_runtime::{Draft, Model, Session, Turn, enable_metal, using_metal};
+use pmoe_runtime::{Draft, GpuCounters, Model, Session, Turn, enable_metal, using_metal};
 use std::{
     cell::RefCell,
     ffi::{CStr, CString, c_char, c_void},
@@ -70,9 +70,37 @@ pub struct Layer {
     requests: u64,
     free_bytes: u64,
 }
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Profile {
+    prefill_commands: u64,
+    prefill_gpu_us: u64,
+    decode_commands: u64,
+    decode_gpu_us: u64,
+    decode_dispatch_us: u64,
+    decode_attention_us: u64,
+    decode_expert_us: u64,
+    decode_ready_us: u64,
+    failures: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pmoe_set_background(background: u32) {
+    pmoe_runtime::set_background(background != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pmoe_gpu_diagnostic() -> *const c_char {
+    LAST.with(|s| {
+        *s.borrow_mut() = CString::new(pmoe_runtime::last_gpu_error().replace('\0', " ")).unwrap();
+        s.borrow().as_ptr()
+    })
+}
+
 type Emit = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize) -> i32;
 pub struct Handle {
     session: Mutex<Session>,
+    profile: Mutex<Profile>,
     stop: AtomicBool,
 }
 impl Handle {
@@ -134,6 +162,7 @@ pub unsafe extern "C" fn pmoe_open(config: *const Config) -> *mut Handle {
         let session = Session::new(m, c.capacity as usize, draft, cp.as_deref())?;
         Ok(Box::into_raw(Box::new(Handle {
             session: Mutex::new(session),
+            profile: Mutex::default(),
             stop: AtomicBool::new(false),
         })))
     })
@@ -186,6 +215,7 @@ pub unsafe extern "C" fn pmoe_run(
         let unlimited = max_tokens == 0;
         let reserve = if unlimited { 1 } else { max_tokens as usize };
         let before = s.draft.as_ref().map_or(0, |d| d.policy.rounds);
+        let start_gpu = GpuCounters::read();
         let mut turn = if flags & 4 != 0 {
             ensure!(len == 0, "resume does not accept a prompt");
             if reserve + s.sequence().pos() > s.sequence().capacity() {
@@ -211,6 +241,12 @@ pub unsafe extern "C" fn pmoe_run(
         stats.cached = turn.prefix as u64;
         stats.compacted = turn.compacted as u64;
         stats.prefill_us = turn.prefill_us;
+        // pmoe_layer describes this decode only, even on a reused epoch.
+        s.model.totals = std::array::from_fn(|layer| pmoe_runtime::LayerMetrics {
+            layer,
+            ..Default::default()
+        });
+        let after_prefill = GpuCounters::read();
         if !stopped() {
             let gen_limit = if unlimited {
                 s.sequence().capacity().saturating_sub(s.sequence().pos())
@@ -229,6 +265,19 @@ pub unsafe extern "C" fn pmoe_run(
                 !stopped()
             })?;
         }
+        let prefill = after_prefill.since(start_gpu);
+        let decode = GpuCounters::read().since(after_prefill);
+        *h.profile.lock().unwrap() = Profile {
+            prefill_commands: prefill.commands,
+            prefill_gpu_us: prefill.gpu_ns / 1000,
+            decode_commands: decode.commands,
+            decode_gpu_us: decode.gpu_ns / 1000,
+            decode_dispatch_us: decode.wall_ns / 1000,
+            decode_attention_us: s.model.totals.iter().map(|m| m.attention_us).sum(),
+            decode_expert_us: s.model.totals.iter().map(|m| m.expert_us).sum(),
+            decode_ready_us: s.model.totals.iter().map(|m| m.ready_us).sum(),
+            failures: prefill.failures + decode.failures,
+        };
         stats.generated = turn.output.len() as u64;
         stats.proposed = turn.proposed as u64;
         stats.accepted = turn.accepted as u64;
@@ -261,6 +310,17 @@ pub unsafe extern "C" fn pmoe_layer(p: *const Handle, i: u32, out: *mut Layer) -
             requests: l.requests,
             free_bytes: l.free_bytes as u64,
         };
+        Ok(0)
+    })
+}
+/// # Safety
+/// p must be a live handle and out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_profile(p: *const Handle, out: *mut Profile) -> i32 {
+    boundary(-1, || {
+        let h = unsafe { p.as_ref() }.context("missing handle")?;
+        *unsafe { out.as_mut() }.context("missing profile destination")? =
+            *h.profile.lock().unwrap();
         Ok(0)
     })
 }

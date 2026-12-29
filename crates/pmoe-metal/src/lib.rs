@@ -8,6 +8,70 @@ use std::{
 };
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
+static COMMANDS: AtomicU64 = AtomicU64::new(0);
+static WALL_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hide GPU execution while the app is in the background. Keep the shared
+/// allocations live and CPU-readable so foregrounding needs no reload.
+pub fn set_background(background: bool) {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        unsafe extern "C" {
+            fn pm_gpu_background(background: bool);
+        }
+        // SAFETY: the native gate takes no borrowed memory and synchronizes
+        // with the final command commit even if encoding has already started.
+        unsafe { pm_gpu_background(background) };
+    }
+    PAUSED.store(background, Ordering::Release);
+}
+pub fn can_dispatch() -> bool {
+    active() && !PAUSED.load(Ordering::Acquire)
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Counters {
+    pub commands: u64,
+    pub failures: u64,
+    pub wall_ns: u64,
+    pub gpu_ns: u64,
+}
+impl Counters {
+    pub fn read() -> Self {
+        Self {
+            commands: COMMANDS.load(Ordering::Relaxed),
+            failures: failures(),
+            wall_ns: WALL_NS.load(Ordering::Relaxed),
+            gpu_ns: gpu_ns(),
+        }
+    }
+    pub fn since(self, start: Self) -> Self {
+        Self {
+            commands: self.commands.saturating_sub(start.commands),
+            failures: self.failures.saturating_sub(start.failures),
+            wall_ns: self.wall_ns.saturating_sub(start.wall_ns),
+            gpu_ns: self.gpu_ns.saturating_sub(start.gpu_ns),
+        }
+    }
+}
+pub fn last_error() -> String {
+    LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+fn measured<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
+    ensure!(can_dispatch(), "Metal suspended in background");
+    let start = std::time::Instant::now();
+    let result = op();
+    WALL_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    COMMANDS.fetch_add(1, Ordering::Relaxed);
+    if let Err(e) = &result {
+        *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = format!("{e:#}");
+        FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
 pub fn gpu_ns() -> u64 {
     GPU_NS.load(Ordering::Relaxed)
 }
@@ -151,11 +215,7 @@ pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     }
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        let r = apple::dispatch(jobs);
-        if r.is_err() {
-            FAILURES.fetch_add(1, Ordering::Relaxed);
-        }
-        r
+        measured(|| apple::dispatch(jobs))
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     anyhow::bail!("no Metal device")
@@ -212,6 +272,8 @@ pub fn moe(
                 && supported(sh.gate_kind)
                 && supported(sh.up_kind)
                 && supported(sh.down_kind)
+                && sh.gate_kind.block().0 >= 32
+                && sh.down_kind.block().0 >= 32
                 && sh.gate_kind.block().0 == sh.up_kind.block().0,
             "unsupported Metal shared expert format"
         );
@@ -224,11 +286,7 @@ pub fn moe(
     }
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        let r = apple::dispatch_moe(xs, tasks, shared);
-        if r.is_err() {
-            FAILURES.fetch_add(1, Ordering::Relaxed);
-        }
-        r
+        measured(|| apple::dispatch_moe(xs, tasks, shared))
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     {
@@ -300,13 +358,11 @@ pub fn mixer_with_routers(
     }
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        let r = apple::dispatch_mixer_route(
-            gamma, down_buf, down_kind, down_rows, up_buf, up_kind, r0, r1, xs,
-        );
-        if r.is_err() {
-            FAILURES.fetch_add(1, Ordering::Relaxed);
-        }
-        r
+        measured(|| {
+            apple::dispatch_mixer_route(
+                gamma, down_buf, down_kind, down_rows, up_buf, up_kind, r0, r1, xs,
+            )
+        })
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     {

@@ -410,3 +410,82 @@ fn fused_moe_and_mixer_match_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+/// Exercise the actual eight-token, eight-expert limit including all 72
+/// scratch slots. Use a single-token dispatch as an independent layout oracle.
+#[test]
+fn full_moe_scratch_and_mixed_quantization() -> Result<()> {
+    activate()?;
+    let mut seed = 432188u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let xs: Vec<Vec<f32>> = (0..8)
+        .map(|_| (0..2048).map(|_| byte() as f32 / 128. - 1.).collect())
+        .collect();
+    let refs: Vec<_> = xs.iter().map(Vec::as_slice).collect();
+    let mut matrix = |k: Kind, cols, rows| -> Result<Buffer> {
+        let mut b = Buffer::new(k.bytes(cols)? * rows)?;
+        fill_quant(&mut b, k, &mut byte);
+        Ok(b)
+    };
+    let g = matrix(Kind::Q5K, 2048, 512)?;
+    let u = matrix(Kind::Q5K, 2048, 512)?;
+    let d = matrix(Kind::Q5K, 512, 2048)?;
+    let alphas = [0.06; 8];
+    let shared = MoeSharedSpec {
+        gate_buf: &g,
+        up_buf: &u,
+        down_buf: &d,
+        gate_kind: Kind::Q5K,
+        up_kind: Kind::Q5K,
+        down_kind: Kind::Q5K,
+        alphas: &alphas,
+    };
+    for down in [Kind::IQ2XS, Kind::IQ2S, Kind::Q8_0] {
+        let k = Kind::IQ2XXS;
+        let len = k.bytes(2048)? * 512;
+        let mut buffers = Vec::new();
+        for _ in 0..8 {
+            let mut b = Buffer::new(len * 2 + down.bytes(512)? * 2048)?;
+            fill_quant(&mut b[..len * 2], k, &mut byte);
+            fill_quant(&mut b[len * 2..], down, &mut byte);
+            buffers.push(b);
+        }
+        let tasks = |n| {
+            buffers
+                .iter()
+                .flat_map(|buffer| {
+                    (0..n).map(move |token| MoeExpertTask {
+                        buffer,
+                        gate_offset: 0,
+                        up_offset: len,
+                        down_offset: 2 * len,
+                        gate_kind: k,
+                        up_kind: k,
+                        down_kind: down,
+                        token,
+                        weight: 0.125,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let batched = moe(&refs, &tasks(8), Some(&shared))?;
+        for (t, row) in batched.iter().enumerate() {
+            let one = MoeSharedSpec {
+                alphas: &alphas[t..=t],
+                ..shared
+            };
+            let serial = moe(&refs[t..=t], &tasks(1), Some(&one))?;
+            assert_close(
+                &format!("{down:?} token {t}"),
+                &serial[0],
+                row,
+                1e-3,
+                0.99999,
+            );
+        }
+    }
+    Ok(())
+}

@@ -10,9 +10,12 @@ pub struct Matrix {
 pub fn projection(t: &Tensor, data: &[u8], x: &[f32]) -> Vec<f32> {
     assert_eq!(t.dims[0], x.len());
     assert_eq!(t.plane_size(), data.len());
-    let input = Input::new(t.kind, x);
-    let stride = t.row_size();
-    if t.rows() < 64 {
+    project_rows(t.kind, t.row_size(), data, x)
+}
+
+pub fn project_rows(kind: pmoe_quant::Kind, stride: usize, data: &[u8], x: &[f32]) -> Vec<f32> {
+    let input = Input::new(kind, x);
+    if data.len() / stride < 64 {
         data.chunks_exact(stride)
             .map(|row| input.dot(row))
             .collect()
@@ -36,7 +39,7 @@ impl Matrix {
         Ok(Self { shape, data })
     }
     pub fn mv(&self, x: &[f32]) -> Vec<f32> {
-        if pmoe_metal::active()
+        if pmoe_metal::can_dispatch()
             && pmoe_metal::supported(self.shape.kind)
             && self.shape.rows() >= 256
         {
@@ -56,7 +59,7 @@ impl Matrix {
     /// Encode independent projections in matrix-major order so adjacent
     /// tokens can reuse weights and the caller waits for one command buffer.
     pub fn group<const N: usize>(matrices: [&Self; N], xs: &[&[f32]]) -> [Vec<Vec<f32>>; N] {
-        if pmoe_metal::active()
+        if pmoe_metal::can_dispatch()
             && !xs.is_empty()
             && xs.len() <= 8
             && N <= 4
@@ -118,7 +121,7 @@ impl Matrix {
         }
         let rows = self.shape.rows();
         let out_bytes = rows.saturating_mul(4).next_multiple_of(256);
-        if pmoe_metal::active()
+        if pmoe_metal::can_dispatch()
             && pmoe_metal::supported(self.shape.kind)
             && rows >= 256
             && xs.len() <= 16

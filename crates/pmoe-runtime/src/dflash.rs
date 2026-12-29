@@ -251,7 +251,7 @@ impl Block {
         }
         let coeff = self.ffn.proj.many(&hidden);
         let inputs = self.ffn.apply(&hidden, &coeff, 0);
-        let outputs: Vec<_> = if pmoe_metal::active() {
+        let outputs: Vec<_> = if pmoe_metal::can_dispatch() {
             let refs: Vec<_> = inputs.iter().map(Vec::as_slice).collect();
             let [mut gates, ups] = Matrix::group([&self.gate, &self.up], &refs);
             for (gate, up) in gates.iter_mut().zip(ups) {
@@ -374,7 +374,7 @@ impl Draft {
     }
     pub fn propose(&self, m: &Model, anchor: u32, n: usize) -> Result<Vec<u32>> {
         ensure!((1..=6).contains(&n), "invalid draft length");
-        let failures = pmoe_metal::failures();
+
         let embedding = |id: u32| -> Result<Vec<f32>> {
             let k = "token_embd.weight";
             let mut r = vec![0.; 2048];
@@ -395,10 +395,7 @@ impl Draft {
             norm(row, &self.gamma);
         }
         let scores_batch = m.output.many(&h[1..]);
-        ensure!(
-            pmoe_metal::failures() == failures,
-            "draft projection failed"
-        );
+
         for (row, logits) in h[1..].iter().zip(scores_batch) {
             let candidates = top(&logits, 16);
             let mut gate = self.selector.mv(row);
@@ -447,7 +444,6 @@ impl Draft {
         Ok(scores)
     }
     fn push_features(&mut self, features: &[Vec<f32>]) -> Result<()> {
-        let failures = pmoe_metal::failures();
         let mut encoded = self.encoder.many(features);
         for row in &mut encoded {
             norm(row, &self.enc_norm);
@@ -461,10 +457,7 @@ impl Draft {
             }
         }
         self.pos += features.len();
-        ensure!(
-            pmoe_metal::failures() == failures,
-            "draft KV projection failed"
-        );
+
         Ok(())
     }
     /// Batched greedy verification: evaluate anchor + drafted tokens together
@@ -522,14 +515,9 @@ impl Draft {
         let mut scores = Vec::new().into_iter();
         for j in 0..b {
             if scores.len() == 0 {
-                if pmoe_metal::active() {
-                    let failures = pmoe_metal::failures();
+                if pmoe_metal::can_dispatch() {
                     let mixed = m.head.mix_batch(&hs[j..(j + 4).min(b)]).0;
                     scores = m.output.many(&mixed).into_iter();
-                    ensure!(
-                        pmoe_metal::failures() == failures,
-                        "verify projection failed"
-                    );
                 } else {
                     scores = vec![m.logits_for(&hs[j])?].into_iter();
                 }

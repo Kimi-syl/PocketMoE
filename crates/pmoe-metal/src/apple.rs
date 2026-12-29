@@ -56,6 +56,7 @@ struct RawMoeTokenIn {
     shared_alpha: f32,
 }
 unsafe extern "C" {
+    fn pm_gpu_error() -> *const std::ffi::c_char;
     fn pm_gpu_init(grids: *const i8, len: usize) -> bool;
     fn pm_gpu_alloc(cap: usize, ptr: *mut *mut u8) -> *mut c_void;
     fn pm_gpu_free(handle: *mut c_void);
@@ -93,6 +94,13 @@ unsafe extern "C" {
         r1_out: *mut f32,
         time: *mut u64,
     ) -> bool;
+}
+fn command_error() -> String {
+    // SAFETY: the backend returns a NUL-terminated thread-local string. Copy
+    // it before another command on this thread can change the diagnostic.
+    unsafe { std::ffi::CStr::from_ptr(pm_gpu_error()) }
+        .to_string_lossy()
+        .into_owned()
 }
 static READY: OnceLock<bool> = OnceLock::new();
 pub fn activate() -> Result<()> {
@@ -206,7 +214,8 @@ pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     // call. Each result allocation has exactly rows floats and no aliases.
     ensure!(
         unsafe { pm_gpu_batch(raw.as_ptr(), raw.len(), &mut ns) },
-        "Metal command failed"
+        "Metal command failed: {}",
+        command_error()
     );
     GPU_NS.fetch_add(ns, Ordering::Relaxed);
     Ok(result)
@@ -312,7 +321,8 @@ pub(super) fn dispatch_moe(
                 &mut ns,
             )
         },
-        "Metal fused MoE command failed"
+        "Metal fused MoE command failed: {}",
+        command_error()
     );
     GPU_NS.fetch_add(ns, Ordering::Relaxed);
     Ok(flat.chunks_exact(2048).map(|c| c.to_vec()).collect())
@@ -395,7 +405,8 @@ pub(super) fn dispatch_mixer_route(
                 &mut ns,
             )
         },
-        "Metal fused mixer command failed"
+        "Metal fused mixer command failed: {}",
+        command_error()
     );
     GPU_NS.fetch_add(ns, Ordering::Relaxed);
     let mixed = mixed_flat.chunks_exact(2048).map(|c| c.to_vec()).collect();
