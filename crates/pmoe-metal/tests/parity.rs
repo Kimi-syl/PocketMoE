@@ -1035,11 +1035,6 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 24) as u8
     };
-    let mut matrix = |k: Kind, cols, rows| -> Result<Buffer> {
-        let mut b = Buffer::new(k.bytes(cols)? * rows)?;
-        fill_quant(&mut b, k, &mut byte);
-        Ok(b)
-    };
     // Build 8 distinct experts (IQ2XXS gate/up, Q4K down) + shared expert (Q4K)
     let gk = Kind::IQ2XXS;
     let dk = Kind::Q4K;
@@ -1053,6 +1048,11 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
         fill_quant(&mut buf[2 * gb..], dk, &mut byte);
         experts.push(buf);
     }
+    let mut matrix = |k: Kind, cols, rows| -> Result<Buffer> {
+        let mut b = Buffer::new(k.bytes(cols)? * rows)?;
+        fill_quant(&mut b, k, &mut byte);
+        Ok(b)
+    };
     let sh_g = matrix(Kind::Q4K, 2048, 512)?;
     let sh_u = matrix(Kind::Q4K, 2048, 512)?;
     let sh_d = matrix(Kind::Q4K, 512, 2048)?;
