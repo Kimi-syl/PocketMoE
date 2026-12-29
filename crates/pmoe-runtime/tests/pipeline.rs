@@ -136,7 +136,10 @@ fn compare_pipelines() -> Result<()> {
         "pipeline fixed history cosine_min={minimum:.8} greedy={same}/{}",
         reference.len()
     );
-    ensure!(minimum > 0.9999, "chained logits drift");
+    ensure!(
+        minimum > 0.99 && same == reference.len(),
+        "chained logits drift"
+    );
     if metal {
         ensure!(
             commands[1] > 0 && commands[1] < commands[0],

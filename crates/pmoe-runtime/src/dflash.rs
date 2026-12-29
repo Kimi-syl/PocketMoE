@@ -198,7 +198,7 @@ impl Block {
             })
             .collect();
         let outputs: Vec<_> = queries
-            .into_iter()
+            .into_par_iter()
             .enumerate()
             .map(|(i, mut query)| {
                 let mut out = vec![0.; 2048];
@@ -379,11 +379,11 @@ impl Draft {
         for row in &mut h[1..] {
             norm(row, &self.gamma);
         }
-        let scores_batch = m.output.many(&h[1..]);
+        let h_refs: Vec<&[f32]> = h[1..].iter().map(Vec::as_slice).collect();
+        let [scores_batch, gates_batch] = Matrix::group([&m.output, &self.selector], &h_refs);
 
-        for (row, logits) in h[1..].iter().zip(scores_batch) {
+        for (logits, mut gate) in scores_batch.into_iter().zip(gates_batch) {
             let candidates = top(&logits, 16);
-            let mut gate = self.selector.mv(row);
             for (v, p) in gate.iter_mut().zip(lookup(&self.prev, prev)?) {
                 *v *= p;
             }
