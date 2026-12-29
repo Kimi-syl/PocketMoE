@@ -593,6 +593,11 @@ fn chained_attention_matches_separate_commands() -> Result<()> {
     };
     let streams = values(8192);
     let mut h = values(4096);
+    for row in &mut h {
+        for (i, x) in row.iter_mut().enumerate() {
+            *x *= 0.813_934 + (i % 31) as f32 * 0.017;
+        }
+    }
     h[0].fill(0.);
     let gates = values(4);
     for n in [1, 2, 3, 5, 8] {
@@ -620,7 +625,13 @@ fn chained_attention_matches_separate_commands() -> Result<()> {
             .collect();
         let expected = batch(&jobs)?;
         for (idx, (r, e)) in a.projected.iter().flatten().zip(&expected).enumerate() {
-            assert_close(&format!("post n={n} idx={idx}"), e, r, 0.01, 0.99999);
+            let diff = e.iter().zip(r).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                diff,
+                0,
+                "projection n={n} idx={idx} {:?}",
+                projections[idx / n].kind
+            );
         }
         let jobs: Vec<_> = inputs
             .iter()
@@ -642,7 +653,12 @@ fn chained_attention_matches_separate_commands() -> Result<()> {
                     *v += g * z;
                 }
             }
-            assert_close("blend", &reference, &residual[i], 0.01, 0.99999);
+            let diff = reference
+                .iter()
+                .zip(&residual[i])
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(diff, 0, "residual n={n} i={i}");
         }
         let rs: Vec<_> = residual.iter().map(Vec::as_slice).collect();
         let b_ref = mix.project(&rs, None, &projections[4..])?;

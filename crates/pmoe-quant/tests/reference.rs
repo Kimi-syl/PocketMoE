@@ -4,7 +4,9 @@ use std::{fs, path::PathBuf};
 #[ignore = "requires external GGUF reference rows"]
 fn rows() {
     let dir = PathBuf::from(std::env::var_os("PMOE_ROWS").unwrap());
-    for id in [0, 1, 8, 12, 13, 16, 17, 20, 22, 29, 30] {
+    // UD-IQ1_S uses type 19 in place of type 22 in the original fixture.
+    let iq = if dir.join("19.bin").exists() { 19 } else { 22 };
+    for id in [0, 1, 8, 12, 13, 16, 17, iq, 20, 29, 30] {
         let kind = Kind::parse(id).unwrap();
         let data = fs::read(dir.join(format!("{id}.bin"))).unwrap();
         let reference = fs::read(dir.join(format!("{id}.f32"))).unwrap();
@@ -22,7 +24,7 @@ fn rows() {
 }
 
 // The first two ordered grid vectors are [-1;8] and [1,-1,...,-1].
-// The final code can be checked independently of the SIMD lookup path.
+// Check multiplication and shift signs independently of SIMD.
 #[test]
 fn iq1s_packed_header() {
     let kind = Kind::parse(19).unwrap();

@@ -982,6 +982,23 @@ kernel void pmoe_mixer_combine(
     mixedOut[t * 2048 + j] = acc;
 }
 
+// Chain boundaries must reproduce the CPU's separate multiply and add,
+// and quantize the same bytes even on values bordering a half-integer.
+// Keep fast math in the matrix kernels. Restrict the stricter FP mode to
+// this small part of the pipeline.
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+
+inline float quant_div(float a, float b) {
+    if (b == 0.0f) return 0.0f;
+    // Correct a reciprocal estimate using the unrounded residual. Both
+    // arguments are normal for the activation scales used here.
+    float r = 1.0f / b;
+    r = fma(r, fma(-r, b, 1.0f), r);
+    float q = a * r;
+    return fma(fma(-q, b, a), r, q);
+}
+
 // Reuse one quantized mixed vector across every matrix of the same block
 // size. Q8_0 uses half scales and round-away; Q8_K uses signed reciprocal
 // scales and round-to-even, as in pmoe_quant::Input.
@@ -996,8 +1013,8 @@ kernel void pmoe_project_quant(
     uint group = tid / 32;
     if (block == 32) {
         float v = input[tid];
-        float scale = simd_max(fabs(v)) / 127.0f;
-        float inv = scale > 0 ? 1.0f / scale : 0.0f;
+        float scale = quant_div(simd_max(fabs(v)), 127.0f);
+        float inv = quant_div(1.0f, scale);
         q[tid] = char(clamp(int(round(v * inv)), -127, 127));
         if (lane == 0) d[group] = float(half(scale));
     } else {
@@ -1012,11 +1029,11 @@ kernel void pmoe_project_quant(
         float maximum = simd_max(fabs(peak));
         uint index = simd_min(fabs(peak) == maximum ? best * 32 + lane : 256u);
         peak = simd_shuffle(peak, ushort(index & 31u));
-        float inv = maximum > 0 ? -127.0f / peak : 0.0f;
+        float inv = quant_div(-127.0f, peak);
         for (uint i = 0; i < 8; ++i) {
             q[base + i * 32] = char(clamp(int(rint(v[i] * inv)), -127, 127));
         }
-        if (lane == 0) d[group] = maximum > 0 ? 1.0f / inv : 0.0f;
+        if (lane == 0) d[group] = quant_div(1.0f, inv);
     }
 }
 
