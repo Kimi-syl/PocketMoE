@@ -308,39 +308,100 @@ kernel void pmoe_q8_0_n(
     }
 }
 
-// ---------- Q4_K (kind == 12) ----------
-
-inline void unpack_k_scales(device const uchar *s, thread uint (&c)[8], thread uint (&m)[8]) {
-    uchar s0 = s[0], s1 = s[1], s2 = s[2], s3 = s[3];
-    uchar s4 = s[4], s5 = s[5], s6 = s[6], s7 = s[7];
-    uchar s8 = s[8], s9 = s[9], s10 = s[10], s11 = s[11];
-    c[0] = s0 & 63; m[0] = s4 & 63;
-    c[1] = s1 & 63; m[1] = s5 & 63;
-    c[2] = s2 & 63; m[2] = s6 & 63;
-    c[3] = s3 & 63; m[3] = s7 & 63;
-    c[4] = (s8  & 15) | ((s0 >> 6) << 4); m[4] = (s8  >> 4) | ((s4 >> 6) << 4);
-    c[5] = (s9  & 15) | ((s1 >> 6) << 4); m[5] = (s9  >> 4) | ((s5 >> 6) << 4);
-    c[6] = (s10 & 15) | ((s2 >> 6) << 4); m[6] = (s10 >> 4) | ((s6 >> 6) << 4);
-    c[7] = (s11 & 15) | ((s3 >> 6) << 4); m[7] = (s11 >> 4) | ((s7 >> 6) << 4);
+inline int dot_char4x2(int4 t0, int4 t1, int4 x0, int4 x1) {
+    return t0.x * x0.x + t0.y * x0.y + t0.z * x0.z + t0.w * x0.w
+         + t1.x * x1.x + t1.y * x1.y + t1.z * x1.z + t1.w * x1.w;
 }
 
-inline float q4k_block_row(device const uchar *b, uint lane, float sc, thread const int (&q)[8]) {
-    uint c[8], m[8];
-    unpack_k_scales(b + 4, c, m);
-    device const uchar *qs = b + 16;
-    int accum = 0, bias = 0;
-    for (uint g2 = 0; g2 < 4; ++g2) {
-        uchar qb = qs[lane + 32 * g2];
-        uint v0 = qb & 15;
-        uint v1 = qb >> 4;
-        int q0 = q[2 * g2];
-        int q1 = q[2 * g2 + 1];
-        accum += q0 * int(v0 * c[2 * g2]) + q1 * int(v1 * c[2 * g2 + 1]);
-        bias  += q0 * int(m[2 * g2])      + q1 * int(m[2 * g2 + 1]);
+// ---------- Q4_K and Q5_K ----------
+// Four lanes own each group of 32 values. A lane loads two adjacent
+// four-byte vectors and only its own scale/min pair, instead of unpacking
+// all eight scales and minima for eight independent strided loads.
+template<bool five>
+inline void k_lane(device const uchar *b, uint lane, thread int4 &w0, thread int4 &w1,
+                   thread int &scale, thread int &bias) {
+    uint g = lane >> 2;
+    uint col = (lane & 3) * 8;
+    device const uchar *s = b + 4;
+    uint lo = uint(s[g & 3]);
+    uint hi = uint(s[4 + (g & 3)]);
+    uint ext = uint(s[8 + (g & 3)]);
+    scale = int(g < 4 ? lo & 63u : (ext & 15u) | ((lo >> 6) << 4));
+    bias = int(g < 4 ? hi & 63u : (ext >> 4) | ((hi >> 6) << 4));
+    device const uchar4 *v = (device const uchar4 *)(b + (five ? 48 : 16) + 32 * (g >> 1) + col);
+    uint shift = 4 * (g & 1);
+    w0 = int4((uint4(v[0]) >> shift) & 15u);
+    w1 = int4((uint4(v[1]) >> shift) & 15u);
+    if (five) {
+        device const uchar4 *h = (device const uchar4 *)(b + 16 + col);
+        w0 |= int4(((uint4(h[0]) >> g) & 1u) << 4);
+        w1 |= int4(((uint4(h[1]) >> g) & 1u) << 4);
     }
-    int sa = simd_sum(accum);
-    int sb = simd_sum(bias);
-    return fma(scale16(b) * sc, float(sa), -(scale16(b + 2) * sc) * float(sb));
+}
+inline int sum8(int4 x, int4 y) {
+    int4 z = x + y;
+    return (z.x + z.y) + (z.z + z.w);
+}
+template<bool five>
+inline float k_row(device const uchar *b, uint lane, int4 x0, int4 x1, int sum, float sc) {
+    int4 w0, w1;
+    int scale, bias;
+    k_lane<five>(b, lane, w0, w1, scale, bias);
+    int a = simd_sum(dot_char4x2(w0,w1,x0,x1) * scale);
+    int m = simd_sum(sum * bias);
+    return fma(scale16(b) * sc, float(a), -(scale16(b + 2) * sc) * float(m));
+}
+
+template<bool five>
+inline void k_single(device const uchar *weights, device const char *activation,
+                     device const float *scales, device float *out, constant Params &p,
+                     uint tid, uint lane) {
+    uint first = (tid >> 5) * 4;
+    if (first >= p.rows) return;
+    device const uchar *base = weights + p.offset + first * p.stride;
+    float4 total = 0;
+    for (uint i = 0; i < p.cols / 256; ++i) {
+        device const char4 *x = (device const char4 *)(activation + i * 256 + 8 * lane);
+        int4 x0 = int4(x[0]), x1 = int4(x[1]);
+        int sum = sum8(x0, x1);
+        device const uchar *b = base + i * (five ? 176 : 144);
+        for (uint r = 0; r < 4; ++r) {
+            if (first + r < p.rows)
+                total[r] += k_row<five>(b + r * p.stride, lane, x0, x1, sum, scales[i]);
+        }
+    }
+    if (lane == 0) {
+        for (uint r = 0; r < 4 && first + r < p.rows; ++r) out[first + r] = total[r];
+    }
+}
+
+template<bool five>
+inline void k_group(device const uchar *weights, device const char *activation,
+                    device const float *scales, device float *out, constant Params &p,
+                    uint tid, uint lane) {
+    uint row = tid >> 5;
+    if (row >= p.rows) return;
+    device const uchar *base = weights + p.offset + row * p.stride;
+    float4 total = 0;
+    for (uint i = 0; i < p.cols / 256; ++i) {
+        device const uchar *b = base + i * (five ? 176 : 144);
+        int4 w0, w1;
+        int scale, bias;
+        k_lane<five>(b, lane, w0, w1, scale, bias);
+        int4 a = 0, m = 0;
+        for (uint t = 0; t < p.tokens; ++t) {
+            device const char4 *x = (device const char4 *)(activation + t * p.qStep + i * 256 + 8 * lane);
+            int4 x0 = int4(x[0]), x1 = int4(x[1]);
+            a[t] = dot_char4x2(w0,w1,x0,x1) * scale;
+            m[t] = sum8(x0,x1) * bias;
+        }
+        float4 sc = read4_d(scales + i, p);
+        // Match the order of the direct kernel for draft verification.
+        total += fma(scale16(b) * sc, float4(simd_sum(a)), -(scale16(b+2) * sc) * float4(simd_sum(m)));
+    }
+    if (lane == 0) {
+        for (uint t = 0; t < p.tokens; ++t) out[t * p.oStep + row] = total[t];
+    }
 }
 
 kernel void pmoe_q4k_1(
@@ -352,34 +413,7 @@ kernel void pmoe_q4k_1(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row0 = (tid / 32) * 4;
-    uint lane = uint(simdLane);
-    if (row0 >= p.rows) return;
-    bool has1 = (row0 + 1) < p.rows;
-    bool has2 = (row0 + 2) < p.rows;
-    bool has3 = (row0 + 3) < p.rows;
-    device const uchar *base0 = weights + p.offset + row0 * p.stride;
-    device const uchar *base1 = base0 + p.stride;
-    device const uchar *base2 = base1 + p.stride;
-    device const uchar *base3 = base2 + p.stride;
-    float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
-    uint blocks = p.cols / 256;
-    for (uint i = 0; i < blocks; ++i) {
-        device const char *xa = activation + i * 256 + lane;
-        int q[8];
-        for (uint g = 0; g < 8; ++g) q[g] = int(xa[g * 32]);
-        float sc = scales[i];
-        total0 += q4k_block_row(base0 + i * 144, lane, sc, q);
-        if (has1) total1 += q4k_block_row(base1 + i * 144, lane, sc, q);
-        if (has2) total2 += q4k_block_row(base2 + i * 144, lane, sc, q);
-        if (has3) total3 += q4k_block_row(base3 + i * 144, lane, sc, q);
-    }
-    if (lane == 0) {
-        out[row0] = total0;
-        if (has1) out[row0 + 1] = total1;
-        if (has2) out[row0 + 2] = total2;
-        if (has3) out[row0 + 3] = total3;
-    }
+    k_single<false>(weights, activation, scales, out, p, tid, uint(simdLane));
 }
 
 kernel void pmoe_q4k_n(
@@ -391,55 +425,7 @@ kernel void pmoe_q4k_n(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row = tid / 32, lane = uint(simdLane);
-    if (row >= p.rows) return;
-    device const uchar *base = weights + p.offset + row * p.stride;
-    float4 total = 0.0f;
-    uint blocks = p.cols / 256;
-    for (uint i = 0; i < blocks; ++i) {
-        device const uchar *b = base + i * 144;
-        uint c[8], m[8];
-        unpack_k_scales(b + 4, c, m);
-        device const uchar *qs = b + 16;
-        int4 accum = 0, bias = 0;
-        for (uint g2 = 0; g2 < 4; ++g2) {
-            uchar qb = qs[lane + 32 * g2];
-            uint v0 = qb & 15;
-            uint v1 = qb >> 4;
-            int4 q0 = read4_q(activation + i * 256 + (2 * g2) * 32 + lane, p);
-            int4 q1 = read4_q(activation + i * 256 + (2 * g2 + 1) * 32 + lane, p);
-            accum += q0 * int(v0 * c[2 * g2]) + q1 * int(v1 * c[2 * g2 + 1]);
-            bias  += q0 * int(m[2 * g2])      + q1 * int(m[2 * g2 + 1]);
-        }
-        float4 sc = read4_d(scales + i, p);
-        total = fma(scale16(b) * sc, float4(simd_sum(accum)), total);
-        total = fma(-scale16(b + 2) * sc, float4(simd_sum(bias)), total);
-    }
-    if (lane == 0) {
-        for (uint t = 0; t < p.tokens; ++t) out[t * p.oStep + row] = total[t];
-    }
-}
-
-// ---------- Q5_K (kind == 13) ----------
-
-inline float q5k_block_row(device const uchar *b, uint lane, float sc, thread const int (&q)[8]) {
-    uint c[8], m[8];
-    unpack_k_scales(b + 4, c, m);
-    uint qh = uint(b[16 + lane]);
-    device const uchar *qs = b + 48;
-    int accum = 0, bias = 0;
-    for (uint g2 = 0; g2 < 4; ++g2) {
-        uchar qb = qs[lane + 32 * g2];
-        uint v0 = (qb & 15) | (((qh >> (2 * g2)) & 1) << 4);
-        uint v1 = (qb >> 4) | (((qh >> (2 * g2 + 1)) & 1) << 4);
-        int q0 = q[2 * g2];
-        int q1 = q[2 * g2 + 1];
-        accum += q0 * int(v0 * c[2 * g2]) + q1 * int(v1 * c[2 * g2 + 1]);
-        bias  += q0 * int(m[2 * g2])      + q1 * int(m[2 * g2 + 1]);
-    }
-    int sa = simd_sum(accum);
-    int sb = simd_sum(bias);
-    return fma(scale16(b) * sc, float(sa), -(scale16(b + 2) * sc) * float(sb));
+    k_group<false>(weights, activation, scales, out, p, tid, uint(simdLane));
 }
 
 kernel void pmoe_q5k_1(
@@ -451,34 +437,7 @@ kernel void pmoe_q5k_1(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row0 = (tid / 32) * 4;
-    uint lane = uint(simdLane);
-    if (row0 >= p.rows) return;
-    bool has1 = (row0 + 1) < p.rows;
-    bool has2 = (row0 + 2) < p.rows;
-    bool has3 = (row0 + 3) < p.rows;
-    device const uchar *base0 = weights + p.offset + row0 * p.stride;
-    device const uchar *base1 = base0 + p.stride;
-    device const uchar *base2 = base1 + p.stride;
-    device const uchar *base3 = base2 + p.stride;
-    float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
-    uint blocks = p.cols / 256;
-    for (uint i = 0; i < blocks; ++i) {
-        device const char *xa = activation + i * 256 + lane;
-        int q[8];
-        for (uint g = 0; g < 8; ++g) q[g] = int(xa[g * 32]);
-        float sc = scales[i];
-        total0 += q5k_block_row(base0 + i * 176, lane, sc, q);
-        if (has1) total1 += q5k_block_row(base1 + i * 176, lane, sc, q);
-        if (has2) total2 += q5k_block_row(base2 + i * 176, lane, sc, q);
-        if (has3) total3 += q5k_block_row(base3 + i * 176, lane, sc, q);
-    }
-    if (lane == 0) {
-        out[row0] = total0;
-        if (has1) out[row0 + 1] = total1;
-        if (has2) out[row0 + 2] = total2;
-        if (has3) out[row0 + 3] = total3;
-    }
+    k_single<true>(weights, activation, scales, out, p, tid, uint(simdLane));
 }
 
 kernel void pmoe_q5k_n(
@@ -490,42 +449,10 @@ kernel void pmoe_q5k_n(
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
-    uint row = tid / 32, lane = uint(simdLane);
-    if (row >= p.rows) return;
-    device const uchar *base = weights + p.offset + row * p.stride;
-    float4 total = 0.0f;
-    uint blocks = p.cols / 256;
-    for (uint i = 0; i < blocks; ++i) {
-        device const uchar *b = base + i * 176;
-        uint c[8], m[8];
-        unpack_k_scales(b + 4, c, m);
-        uint qh = uint(b[16 + lane]);
-        device const uchar *qs = b + 48;
-        int4 accum = 0, bias = 0;
-        for (uint g2 = 0; g2 < 4; ++g2) {
-            uchar qb = qs[lane + 32 * g2];
-            uint v0 = (qb & 15) | (((qh >> (2 * g2)) & 1) << 4);
-            uint v1 = (qb >> 4) | (((qh >> (2 * g2 + 1)) & 1) << 4);
-            int4 q0 = read4_q(activation + i * 256 + (2 * g2) * 32 + lane, p);
-            int4 q1 = read4_q(activation + i * 256 + (2 * g2 + 1) * 32 + lane, p);
-            accum += q0 * int(v0 * c[2 * g2]) + q1 * int(v1 * c[2 * g2 + 1]);
-            bias  += q0 * int(m[2 * g2])      + q1 * int(m[2 * g2 + 1]);
-        }
-        float4 sc = read4_d(scales + i, p);
-        total = fma(scale16(b) * sc, float4(simd_sum(accum)), total);
-        total = fma(-scale16(b + 2) * sc, float4(simd_sum(bias)), total);
-    }
-    if (lane == 0) {
-        for (uint t = 0; t < p.tokens; ++t) out[t * p.oStep + row] = total[t];
-    }
+    k_group<true>(weights, activation, scales, out, p, tid, uint(simdLane));
 }
 
 // ---------- IQ1_M (kind == 29) ----------
-
-inline int dot_char4x2(int4 t0, int4 t1, int4 x0, int4 x1) {
-    return t0.x * x0.x + t0.y * x0.y + t0.z * x0.z + t0.w * x0.w
-         + t1.x * x1.x + t1.y * x1.y + t1.z * x1.z + t1.w * x1.w;
-}
 
 inline int iq1m_lane(device const uchar *b, constant char *table, uint lane,
                      int4 x0, int4 x1, int sumx) {

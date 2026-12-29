@@ -196,6 +196,12 @@ pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
         ensure!(
             supported(j.kind)
                 && j.rows > 0
+                && j.offset.is_multiple_of(match j.kind {
+                    Kind::F32 => 16,
+                    Kind::BF16 => 8,
+                    Kind::Q4K | Kind::Q5K => 4,
+                    _ => 1,
+                })
                 && !j.x.is_empty()
                 && j.x.len() <= 10240
                 && (!matches!(j.kind, Kind::F32 | Kind::BF16) || j.x.len().is_multiple_of(4)),
@@ -240,6 +246,9 @@ pub fn moe(
     for t in tasks {
         ensure!(
             t.token < xs.len()
+                && [t.gate_offset, t.up_offset, t.down_offset]
+                    .iter()
+                    .all(|n| n.is_multiple_of(4))
                 && supported(t.gate_kind)
                 && supported(t.up_kind)
                 && supported(t.down_kind)
