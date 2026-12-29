@@ -957,12 +957,27 @@ fn fused_delta_layer_matches_cpu() -> Result<()> {
                 0.99999,
             );
         }
+        let max_state_diff = cpu_state
+            .iter()
+            .zip(gpu_state.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_hs_diff = ref_hs[0]
+            .iter()
+            .zip(gpu_res.hs[0].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "Delta parity n={n}: state_max_diff={max_state_diff:.3e} state_cos={:.9} hs_max_diff={max_hs_diff:.3e} hs_cos={:.9}",
+            cosine(&cpu_state, &gpu_state),
+            cosine(&ref_hs[0], &gpu_res.hs[0]),
+        );
         assert_close(
             &format!("delta state n={n}"),
             &cpu_state,
             &gpu_state,
-            5e-3,
-            0.99999,
+            1e-4,
+            0.999999,
         );
         if n > 1 {
             for t in 0..n - 1 {

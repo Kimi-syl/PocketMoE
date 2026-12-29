@@ -101,12 +101,35 @@ fn compare_pipelines() -> Result<()> {
     let mut fused = split.clone();
     let mut minimum = 1f64;
     let mut same = 0;
-    for &id in &reference {
+    for (step_idx, &id) in reference.iter().enumerate() {
+        let mut split_layers = Vec::with_capacity(40);
         s.model.chained = false;
-        let a = s.model.step(&mut split, id, true)?;
+        let a = s.model.trace_step(&mut split, id, true, |_, h| {
+            split_layers.push(h.to_vec());
+        })?;
+        let mut fused_layers = Vec::with_capacity(40);
         s.model.chained = true;
-        let b = s.model.step(&mut fused, id, true)?;
-        minimum = minimum.min(cosine(&a, &b)?);
+        let b = s.model.trace_step(&mut fused, id, true, |_, h| {
+            fused_layers.push(h.to_vec());
+        })?;
+        let c = cosine(&a, &b)?;
+        if c < 0.9999 {
+            let mut worst_layer = 0;
+            let mut worst_cos = 1.0;
+            for (li, (sl, fl)) in split_layers.iter().zip(&fused_layers).enumerate() {
+                let lc = cosine(sl, fl)?;
+                if lc < 0.9999 && worst_cos == 1.0 {
+                    worst_layer = li;
+                    worst_cos = lc;
+                }
+            }
+            println!(
+                "pipeline drift step={step_idx} logits_cos={c:.8} first_layer_below_0.9999={worst_layer} layer_cos={worst_cos:.8} greedy_a={} greedy_b={}",
+                greedy(&a)?,
+                greedy(&b)?
+            );
+        }
+        minimum = minimum.min(c);
         same += usize::from(greedy(&a)? == greedy(&b)?);
     }
     println!(
