@@ -92,11 +92,13 @@ impl Lookahead {
         self.queued.clear();
         self.issued += self.active.len();
     }
-    fn demand(&mut self, id: usize) {
+    fn demand(&mut self, id: usize) -> bool {
         if let Some(i) = self.active.iter().position(|&x| x == id) {
             self.active.swap_remove(i);
             self.useful += 1;
+            return true;
         }
+        false
     }
 }
 pub struct Ring {
@@ -105,8 +107,11 @@ pub struct Ring {
     workers: Vec<thread::JoinHandle<()>>,
     capacity: usize,
     stride: usize,
-    entries: HashMap<Key, Entry>,
-    layer_counts: Vec<usize>,
+    entries: Vec<HashMap<usize, Entry>>,
+    resident: usize,
+    // Lowest score including pins. A dropped lease must become eligible
+    // without an explicit notification or a cache-wide scan.
+    minima: Vec<Option<(u64, usize)>>,
     layer_steps: Vec<u64>,
     ghost_step: Vec<Vec<u64>>,
     ghost_hits: Vec<Vec<u16>>,
@@ -185,9 +190,10 @@ impl Ring {
             workers,
             capacity,
             stride,
-            entries: HashMap::new(),
+            entries: (0..layers).map(|_| HashMap::new()).collect(),
+            resident: 0,
+            minima: vec![None; layers],
             lookahead: vec![Lookahead::default(); layers],
-            layer_counts: vec![0; layers],
             layer_steps: vec![0; layers],
             ghost_step,
             ghost_hits,
@@ -208,11 +214,13 @@ impl Ring {
     }
     /// Advance a layer's step counter and refresh its 64-step active working-set
     /// estimate so eviction adapts smoothly between compact decode and agent phase shifts.
-    pub fn begin_layer(&mut self, layer: usize) {
+    /// Returns the number of predictions issued for this visit.
+    pub fn begin_layer(&mut self, layer: usize) -> usize {
         if layer >= self.layer_steps.len() {
-            return;
+            return 0;
         }
         self.lookahead[layer].advance();
+        self.minima[layer] = None;
         let step = self.layer_steps[layer] + 1;
         self.layer_steps[layer] = step;
         if step.is_multiple_of(GHOST_WINDOW) {
@@ -225,13 +233,42 @@ impl Ring {
             .iter()
             .filter(|&&s| s > cutoff)
             .count();
+        self.lookahead[layer].active.len()
     }
     pub fn request(&mut self, key: Key) -> Result<Lease> {
         self.schedule(key, false)?
             .context("all expert slots are pinned")
     }
+    /// Reserve already-resident members before any miss can recycle one.
+    /// Keep the caller's router order even when misses are interleaved.
+    pub fn request_batch(
+        &mut self,
+        layer: usize,
+        ids: impl IntoIterator<Item = usize>,
+    ) -> Result<Vec<Lease>> {
+        ensure!(layer < self.entries.len(), "invalid layer");
+        let ids = ids.into_iter();
+        let mut pending = Vec::with_capacity(ids.size_hint().0);
+        for id in ids {
+            let pinned = self.entries[layer]
+                .contains_key(&id)
+                .then(|| self.request(Key(layer, id)))
+                .transpose()?;
+            pending.push((id, pinned));
+        }
+        pending
+            .into_iter()
+            .map(|(id, lease)| lease.map_or_else(|| self.request(Key(layer, id)), Ok))
+            .collect()
+    }
+
     pub fn prefetch(&mut self, key: Key) -> Result<bool> {
-        if self.entries.contains_key(&key) {
+        if self
+            .entries
+            .get(key.0)
+            .context("invalid layer")?
+            .contains_key(&key.1)
+        {
             return Ok(false);
         }
         let state = self.lookahead.get(key.0).context("invalid layer")?;
@@ -259,52 +296,82 @@ impl Ring {
         } else {
             16 * (high - recent) as u64 / (high - low) as u64
         };
-        let freq = self.ghost_hits[key.0][key.1].max(e.uses as u16).min(16) as u64;
+        let freq = self.ghost_hits[key.0][key.1]
+            .max(e.uses.min(16) as u16)
+            .min(16) as u64;
         // Scale bonus above one full token sweep (~layers * 8 ticks) so hot experts
         // survive loop wrap-around even when capacity < layers * 8.
-        let sweep = (self.capacity.max(self.layer_counts.len() * 8)) as u64;
+        let sweep = (self.capacity.max(self.entries.len() * 8)) as u64;
         let bonus = (sweep * freq * freq_scale) / (4 * 16);
         e.referenced.saturating_add(bonus)
     }
-    fn pick_victim(&self, target_layer: usize) -> Option<Key> {
-        let layers = self.layer_counts.len().max(1);
-        let quota = (self.capacity / layers).max(1);
-        let mut over_quota: Option<(Key, u64)> = None;
-        let mut same_layer: Option<(Key, u64)> = None;
-        let mut any_layer: Option<(Key, u64)> = None;
-        for (&k, e) in &self.entries {
-            if Arc::strong_count(&e.slot) != 1 {
-                continue;
-            }
-            let score = self.eviction_score(k, e, quota);
-            let update = |best: &mut Option<(Key, u64)>| {
-                if best.is_none_or(|(_, s)| score < s) {
-                    *best = Some((k, score));
-                }
-            };
-            if self.layer_counts[k.0] > quota {
-                update(&mut over_quota);
-            }
-            if k.0 == target_layer {
-                update(&mut same_layer);
-            }
-            update(&mut any_layer);
+    fn candidate(&mut self, layer: usize, quota: usize) -> Option<(u64, usize, usize)> {
+        let entries = &self.entries[layer];
+        if let Some((score, id)) = self.minima[layer]
+            && Arc::strong_count(&entries[&id].slot) == 1
+        {
+            return Some((score, layer, id));
         }
-        over_quota.or(same_layer).or(any_layer).map(|(k, _)| k)
+        let mut minimum = None;
+        let mut available = None;
+        for (&id, e) in entries {
+            let score = self.eviction_score(Key(layer, id), e, quota);
+            if minimum.is_none_or(|m| (score, id) < m) {
+                minimum = Some((score, id));
+            }
+            if available.is_none_or(|a| (score, layer, id) < a) && Arc::strong_count(&e.slot) == 1 {
+                available = Some((score, layer, id));
+            }
+        }
+        self.minima[layer] = minimum;
+        available
+    }
+
+    fn pick_victim(&mut self, target: usize) -> Option<Key> {
+        let layers = self.entries.len();
+        let quota = (self.capacity / layers).max(1);
+        // First search only layers above quota. Typically the next best
+        // choice is in the requesting layer. Visit all others only if pinned.
+        let mut best = None;
+        for layer in 0..layers {
+            if self.entries[layer].len() > quota
+                && let Some(c) = self.candidate(layer, quota)
+                && best.is_none_or(|b| c < b)
+            {
+                best = Some(c);
+            }
+        }
+        let (_, layer, id) = best
+            .or_else(|| self.candidate(target, quota))
+            .or_else(|| (0..layers).filter_map(|l| self.candidate(l, quota)).min())?;
+        Some(Key(layer, id))
+    }
+    fn remove(&mut self, key: Key) -> Entry {
+        self.minima[key.0] = None;
+        self.resident -= 1;
+        self.entries[key.0].remove(&key.1).unwrap()
+    }
+    fn insert(&mut self, key: Key, entry: Entry) {
+        self.minima[key.0] = None;
+        self.resident += 1;
+        let previous = self.entries[key.0].insert(key.1, entry);
+        debug_assert!(previous.is_none());
     }
     fn schedule(&mut self, key: Key, predict: bool) -> Result<Option<Lease>> {
         let p = self.planes.get(key.0).context("invalid layer")?;
         ensure!(key.1 < p[0].planes(), "invalid expert");
         self.tick += 1;
         if !predict {
-            self.lookahead[key.0].demand(key.1);
             let step = self.layer_steps[key.0].max(1);
             self.ghost_step[key.0][key.1] = step;
             let h = &mut self.ghost_hits[key.0][key.1];
             *h = h.saturating_add(1).min(32);
         }
-        if let Some(e) = self.entries.get_mut(&key) {
-            let predicted = e.predicted;
+        self.minima[key.0] = None;
+        if let Some(e) = self.entries[key.0].get_mut(&key.1) {
+            // Only count a timely prediction if the slot survived until use.
+            // A stale prediction still counts as an ordinary resident hit.
+            let predicted = e.predicted && self.lookahead[key.0].demand(key.1);
             e.referenced = self.tick;
             e.predicted = false;
             e.uses = e.uses.saturating_add(1);
@@ -315,38 +382,38 @@ impl Ring {
             }));
         }
         let size = p.iter().map(Tensor::plane_size).sum();
-        let mut bytes = if self.entries.len() == self.capacity {
+        let slot = if self.resident == self.capacity {
             let Some(victim) = self.pick_victim(key.0) else {
                 return Ok(None);
             };
-            let old = self.entries.remove(&victim).unwrap();
-            self.layer_counts[victim.0] -= 1;
-            Arc::try_unwrap(old.slot)
-                .ok()
-                .unwrap()
-                .content
-                .into_inner()
-                .unwrap()
-                .bytes
+            // An unpinned victim has neither an I/O worker nor an active
+            // consumer. Reuse its allocation, mutex and condition variable.
+            let mut slot = self.remove(victim).slot;
+            let data = Arc::get_mut(&mut slot).unwrap().content.get_mut().unwrap();
+            data.bytes.resize(size);
+            data.error = None;
+            data.ready = false;
+            data.elapsed = Duration::ZERO;
+            slot
         } else {
-            pmoe_metal::Buffer::new(self.stride)?
+            let mut bytes = pmoe_metal::Buffer::new(self.stride)?;
+            bytes.resize(size);
+            Arc::new(Slot {
+                content: Mutex::new(Content {
+                    bytes,
+                    ready: false,
+                    error: None,
+                    elapsed: Duration::ZERO,
+                }),
+                ready: Condvar::new(),
+            })
         };
-        bytes.resize(size);
-        let slot = Arc::new(Slot {
-            content: Mutex::new(Content {
-                bytes,
-                ready: false,
-                error: None,
-                elapsed: Duration::ZERO,
-            }),
-            ready: Condvar::new(),
-        });
         self.sender
             .as_ref()
             .unwrap()
             .send((key, slot.clone()))
             .map_err(|_| anyhow::anyhow!("expert worker stopped"))?;
-        self.entries.insert(
+        self.insert(
             key,
             Entry {
                 slot: slot.clone(),
@@ -355,7 +422,6 @@ impl Ring {
                 uses: if predict { 0 } else { 1 },
             },
         );
-        self.layer_counts[key.0] += 1;
         Ok(Some(Lease {
             slot,
             hit: false,
@@ -385,7 +451,7 @@ mod tests {
         }
         state.advance();
         assert_eq!(state.limit, Some(1));
-        state.demand(1);
+        assert!(!state.demand(1));
         assert_eq!(state.useful, 0);
         for _ in 0..24 {
             state.queued.push(2);
@@ -395,21 +461,16 @@ mod tests {
         state.advance();
         assert_eq!(state.limit, None);
     }
-    #[test]
-    fn per_layer_eviction_prevents_loop_thrashing() {
-        // Simulate 4 layers x 8 experts/step = 32 requests/step with capacity = 24
-        // (6 slots/layer). Flat LRU would achieve 0% hits on repeated hot experts;
-        // per-layer residency retains each layer's 4 hot experts across tokens.
-        let capacity = 24usize;
-        let layers = 4usize;
-        let mut ring = Ring {
+    fn sample_ring(capacity: usize, layers: usize) -> Ring {
+        Ring {
             sender: None,
             workers: vec![],
             capacity,
             stride: 64,
-            entries: HashMap::new(),
+            entries: (0..layers).map(|_| HashMap::new()).collect(),
+            resident: 0,
+            minima: vec![None; layers],
             lookahead: vec![Lookahead::default(); layers],
-            layer_counts: vec![0; layers],
             layer_steps: vec![0; layers],
             ghost_step: vec![vec![0; 256]; layers],
             ghost_hits: vec![vec![0; 256]; layers],
@@ -417,18 +478,126 @@ mod tests {
             tick: 0,
             planes: Arc::new(vec![]),
             packed: false,
-        };
-        let make_slot = || {
-            Arc::new(Slot {
-                content: Mutex::new(Content {
-                    bytes: pmoe_metal::Buffer::new(64).unwrap(),
-                    ready: true,
-                    error: None,
-                    elapsed: Duration::ZERO,
-                }),
-                ready: Condvar::new(),
-            })
-        };
+        }
+    }
+    fn make_slot() -> Arc<Slot> {
+        Arc::new(Slot {
+            content: Mutex::new(Content {
+                bytes: pmoe_metal::Buffer::new(64).unwrap(),
+                ready: true,
+                error: None,
+                elapsed: Duration::ZERO,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn scan(ring: &Ring, target: usize) -> Option<Key> {
+        let quota = (ring.capacity / ring.entries.len()).max(1);
+        let mut best = None;
+        for (layer, entries) in ring.entries.iter().enumerate() {
+            let rank = if entries.len() > quota {
+                0
+            } else if layer == target {
+                1
+            } else {
+                2
+            };
+            for (&id, entry) in entries {
+                if Arc::strong_count(&entry.slot) == 1 {
+                    let item = (
+                        rank,
+                        ring.eviction_score(Key(layer, id), entry, quota),
+                        layer,
+                        id,
+                    );
+                    if best.is_none_or(|b| item < b) {
+                        best = Some(item);
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, layer, id)| Key(layer, id))
+    }
+
+    fn fill_test_cache(capacity: usize, layers: usize) -> Ring {
+        let mut ring = sample_ring(capacity, layers);
+        for i in 0..capacity {
+            ring.insert(
+                Key(i % layers, i / layers),
+                Entry {
+                    slot: make_slot(),
+                    referenced: i as u64 + 1,
+                    predicted: i % 7 == 0,
+                    uses: (i % 23) as u32,
+                },
+            );
+        }
+        ring
+    }
+
+    #[test]
+    fn victim_matches_full_scan_across_pins_and_score_changes() {
+        let mut ring = fill_test_cache(83, 7);
+        let mut pins = Vec::new();
+        for step in 0..512 {
+            let target = step % 7;
+            ring.begin_layer(target);
+            assert_eq!(ring.pick_victim(target), scan(&ring, target));
+            let key = ring.pick_victim(target).unwrap();
+            pins.push(ring.entries[key.0][&key.1].slot.clone());
+            assert_eq!(ring.pick_victim(target), scan(&ring, target));
+            if step % 8 == 7 {
+                pins.clear();
+                assert_eq!(ring.pick_victim(target), scan(&ring, target));
+            }
+            let other = ring.pick_victim(target).unwrap();
+            let mut e = ring.remove(other);
+            e.referenced = step as u64 + 91;
+            e.predicted = false;
+            ring.insert(other, e);
+        }
+    }
+
+    #[test]
+    #[ignore = "cache selection timing, excludes I/O"]
+    fn eviction_timing() {
+        let mut expected = None;
+        for full in [true, false] {
+            let mut ring = fill_test_cache(3251, 40);
+            let start = Instant::now();
+            let mut sum = 0usize;
+            for step in 0..4096 {
+                let target = (step / 4) % 40;
+                ring.minima[target] = None;
+                let k = if full {
+                    scan(&ring, target)
+                } else {
+                    ring.pick_victim(target)
+                }
+                .unwrap();
+                sum += std::hint::black_box(k.1 * 40 + k.0);
+                let mut e = ring.remove(k);
+                e.referenced = 5000 + step as u64;
+                e.predicted = false;
+                e.uses = 1;
+                ring.insert(k, e);
+            }
+            assert_eq!(*expected.get_or_insert(sum), sum);
+            eprintln!(
+                "cache full_scan={full} ns_per_pick={} sum={sum}",
+                start.elapsed().as_nanos() / 4096
+            );
+        }
+    }
+    #[test]
+    fn per_layer_eviction_prevents_loop_thrashing() {
+        // Simulate 4 layers x 8 experts/step = 32 requests/step with capacity = 24
+        // (6 slots/layer). Flat LRU would achieve 0% hits on repeated hot experts;
+        // per-layer residency retains each layer's 4 hot experts across tokens.
+        let capacity = 24usize;
+        let layers = 4usize;
+        let mut ring = sample_ring(capacity, layers);
         let mut hits = 0usize;
         let mut reqs = 0usize;
         for step in 0..10usize {
@@ -455,7 +624,8 @@ mod tests {
                     if step >= 2 {
                         reqs += 1;
                     }
-                    if let Some(e) = ring.entries.get_mut(&key) {
+                    ring.minima[layer] = None;
+                    if let Some(e) = ring.entries[layer].get_mut(&eid) {
                         e.referenced = ring.tick;
                         e.uses += 1;
                         if step >= 2 {
@@ -463,14 +633,13 @@ mod tests {
                         }
                         pinned.push(e.slot.clone());
                     } else {
-                        if ring.entries.len() == ring.capacity {
+                        if ring.resident == ring.capacity {
                             let victim = ring.pick_victim(layer).expect("unpinned victim");
-                            ring.entries.remove(&victim);
-                            ring.layer_counts[victim.0] -= 1;
+                            ring.remove(victim);
                         }
                         let slot = make_slot();
                         pinned.push(slot.clone());
-                        ring.entries.insert(
+                        ring.insert(
                             key,
                             Entry {
                                 slot,
@@ -479,7 +648,6 @@ mod tests {
                                 uses: 1,
                             },
                         );
-                        ring.layer_counts[layer] += 1;
                     }
                 }
                 drop(pinned);
@@ -496,11 +664,21 @@ mod tests {
         let src = Archive::open(std::env::var("PMOE_GGUF")?)?;
         let packed = Archive::open(std::env::var("PMOE_PACKED")?)?;
         let mut a = Ring::new(&src, 40, 4 << 20, 2)?;
+        // Miss first, oldest resident second. The latter must not be evicted.
+        let mut tiny = Ring::new(&packed, 1, 2 * a.bytes_per_slot(), 1)?;
+        let cap = tiny.capacity();
+        for id in 0..cap {
+            tiny.request(Key(0, id))?.read(|_| ())?;
+        }
+        let batch = tiny.request_batch(0, [cap, 0])?;
+        assert!(!batch[0].hit && batch[1].hit);
+        assert!(batch[0].read(|r| r[..128].to_vec())?.0 != batch[1].read(|r| r[..128].to_vec())?.0);
         let mut b = Ring::new(&packed, 40, 4 << 20, 3)?;
         let mut pinned = Vec::new();
         for n in 0..a.capacity() {
             let key = Key(n, 255 - n);
             assert!(b.prefetch(key)?);
+            assert_eq!(b.begin_layer(key.0), 1);
             let x = a.request(key)?;
             let y = b.request(key)?;
             assert!(y.predicted);

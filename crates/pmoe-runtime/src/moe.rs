@@ -483,7 +483,7 @@ impl Moe {
         precomputed: Option<(Vec<f32>, Option<Vec<f32>>)>,
         stats: &mut LayerMetrics,
     ) -> Result<Vec<f32>> {
-        ring.begin_layer(self.id);
+        stats.prefetched = ring.begin_layer(self.id);
         let (mut logits, next_logits) = if let Some(pair) = precomputed {
             pair
         } else if let Some(layer) = next {
@@ -499,18 +499,13 @@ impl Moe {
         for w in &mut weights {
             *w /= sum.max(6.1035156e-5);
         }
-        let leases = selected
-            .iter()
-            .map(|&id| ring.request(Key(self.id, id)))
-            .collect::<Result<Vec<_>>>()?;
+        let leases = ring.request_batch(self.id, selected.iter().copied())?;
         stats.requests = leases.len() as u64;
         stats.cache_hits = leases.iter().filter(|l| l.hit).count();
         stats.prefetch_hits = leases.iter().filter(|l| l.predicted).count();
         if let (Some(layer), Some(nlogits)) = (next, next_logits) {
             for id in top(&nlogits, 8) {
-                if ring.prefetch(Key(layer.id, id))? {
-                    stats.prefetched += 1;
-                }
+                ring.prefetch(Key(layer.id, id))?;
             }
         }
         let use_metal = pmoe_metal::can_dispatch()
@@ -657,7 +652,7 @@ impl Moe {
                 self.forward_with_logits(&xs[0], ring, next, single, stats)?,
             ]));
         }
-        ring.begin_layer(self.id);
+        stats.prefetched = ring.begin_layer(self.id);
         let (router_logits, next_router_logits) = if let Some(pair) = precomputed {
             pair
         } else {
@@ -706,10 +701,7 @@ impl Moe {
             && unique.len() <= max_pin
             && self.weights[0].kind.block().0 == self.weights[1].kind.block().0
         {
-            let leases = unique
-                .iter()
-                .map(|&(eid, _)| ring.request(Key(self.id, eid)))
-                .collect::<Result<Vec<_>>>()?;
+            let leases = ring.request_batch(self.id, unique.iter().map(|&(id, _)| id))?;
             stats.requests += leases.len() as u64;
             stats.cache_hits += leases.iter().filter(|l| l.hit).count();
             stats.prefetch_hits += leases.iter().filter(|l| l.predicted).count();
@@ -724,7 +716,6 @@ impl Moe {
                         if !seen[id] && prefetched_count < 16 {
                             seen[id] = true;
                             if ring.prefetch(Key(layer.id, id))? {
-                                stats.prefetched += 1;
                                 prefetched_count += 1;
                             }
                         }
@@ -939,10 +930,7 @@ impl Moe {
             outs
         };
         for (chunk_idx, chunk) in unique.chunks(max_pin).enumerate() {
-            let leases = chunk
-                .iter()
-                .map(|&(eid, _)| ring.request(Key(self.id, eid)))
-                .collect::<Result<Vec<_>>>()?;
+            let leases = ring.request_batch(self.id, chunk.iter().map(|&(id, _)| id))?;
             stats.requests += leases.len() as u64;
             stats.cache_hits += leases.iter().filter(|l| l.hit).count();
             stats.prefetch_hits += leases.iter().filter(|l| l.predicted).count();
@@ -959,7 +947,6 @@ impl Moe {
                         if !seen[id] && prefetched_count < 16 {
                             seen[id] = true;
                             if ring.prefetch(Key(layer.id, id))? {
-                                stats.prefetched += 1;
                                 prefetched_count += 1;
                             }
                         }
