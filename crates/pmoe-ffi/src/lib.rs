@@ -228,7 +228,7 @@ pub unsafe extern "C" fn pmoe_run(
         } else {
             ensure!(len != 0, "empty prompt");
             let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(prompt, len) })?;
-            let ids = s.tokenizer.encode(text, flags & 2 != 0)?;
+            let ids = s.tokenize_prompt(text, flags & 2 != 0, reserve)?;
             stats.prompt = ids.len() as u64;
             if reserve > s.sequence().capacity()
                 || (flags & 1 == 0 && ids.len() + reserve > s.sequence().capacity())

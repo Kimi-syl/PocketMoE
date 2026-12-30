@@ -25,6 +25,7 @@ pub struct Tokenizer {
     alphabet: [char; 256],
     ids: HashMap<String, u32>,
     controls: Vec<(String, u32)>,
+    is_control: Vec<bool>,
     pieces: Vec<Vec<u8>>,
     merges: HashMap<(u32, u32), (usize, u32)>,
     pub eos: u32,
@@ -89,6 +90,7 @@ impl Tokenizer {
             ids,
             pieces,
             controls,
+            is_control: types.iter().map(|&ty| matches!(ty, 3 | 4)).collect(),
             merges,
             eos,
         })
@@ -166,10 +168,7 @@ impl Tokenizer {
         if parse_controls {
             for (pos, _) in text.match_indices('<') {
                 if pos >= start
-                    && let Some((s, id)) = self
-                        .controls
-                        .iter()
-                        .find(|(s, _)| text[pos..].starts_with(s))
+                    && let Some((s, id)) = self.control_at(&text[pos..])
                 {
                     self.plain(&text[start..pos], &mut out)?;
                     out.push(*id);
@@ -179,6 +178,70 @@ impl Tokenizer {
         }
         self.plain(&text[start..], &mut out)?;
         Ok(out)
+    }
+    fn control_at(&self, text: &str) -> Option<&(String, u32)> {
+        self.controls
+            .iter()
+            .find(|(word, _)| text.starts_with(word))
+    }
+
+    /// A generated assistant reply need not be in canonical BPE form. Preserve
+    /// its actual IDs, including any previously generated turns, only if bytes,
+    /// control-token boundaries and the closing ChatML marker all agree.
+    /// A None result means the caller should tokenize the complete input.
+    pub fn chat_continuation(&self, text: &str, history: &[u32]) -> Result<Option<Vec<u32>>> {
+        let Some(&first) = history.first() else {
+            return Ok(None);
+        };
+        let start = self.control("<|im_start|>")?;
+        if first != start {
+            return Ok(None);
+        }
+        let end = self.control("<|im_end|>")?;
+        let mut pos = 0;
+        let mut assistant_open = false;
+        for &id in history {
+            let piece = self.piece(id)?;
+            if !text.as_bytes()[pos..].starts_with(piece) {
+                return Ok(None);
+            }
+            if self.is_control[id as usize] {
+                // Always compare with the longest matching control as in encode().
+                if piece[0] != b'<' || self.control_at(&text[pos..]).map(|v| v.1) != Some(id) {
+                    return Ok(None);
+                }
+                if id == start {
+                    assistant_open =
+                        text.as_bytes()[pos + piece.len()..].starts_with(b"assistant\n");
+                } else if id == end {
+                    assistant_open = false;
+                }
+            } else {
+                // An ordinary piece may contain '<' or split a control across
+                // two tokens. Check against the entire unread input, not just
+                // this piece. ASCII '<' is always a UTF-8 boundary.
+                for (i, &v) in piece.iter().enumerate() {
+                    if v == b'<' && self.control_at(&text[pos + i..]).is_some() {
+                        return Ok(None);
+                    }
+                }
+            }
+            pos += piece.len();
+        }
+        let Some(rest) = text.get(pos..) else {
+            return Ok(None);
+        };
+        if !assistant_open || !rest.starts_with("<|im_end|>") {
+            return Ok(None);
+        }
+        let suffix = self.encode(rest, true)?;
+        if suffix.first() != Some(&end) {
+            return Ok(None);
+        }
+        let mut ids = Vec::with_capacity(history.len() + suffix.len());
+        ids.extend_from_slice(history);
+        ids.extend(suffix);
+        Ok(Some(ids))
     }
     /// Use explicit control IDs only for delimiters supplied by the host.
     pub fn chat(
@@ -264,6 +327,46 @@ mod tests {
                 .len(),
             256
         );
+    }
+    #[test]
+    #[ignore = "requires Qwen4 GGUF"]
+    fn generated_chat_prefix() -> Result<()> {
+        let tok = Tokenizer::load(&Archive::open(std::env::var("PMOE_GGUF")?)?)?;
+        let prefix = "<|im_start|>user\nQuestion<|im_end|>\n<|im_start|>assistant\n";
+        let suffix = "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n";
+        let reply = "hello world \u{4e2d}";
+        // Deliberately noncanonical one-byte tokenization, including a UTF-8 split.
+        let mut history = tok.encode(prefix, true)?;
+        for c in reply.bytes() {
+            history.push(tok.ids[&tok.alphabet[c as usize].to_string()]);
+        }
+        let text = format!("{prefix}{reply}{suffix}");
+        assert!(!tok.encode(&text, true)?.starts_with(&history));
+        let reuse = tok.chat_continuation(&text, &history)?.unwrap();
+        assert!(reuse.starts_with(&history));
+        assert_eq!(&reuse[history.len()..], tok.encode(suffix, true)?);
+        assert!(
+            tok.chat_continuation(&text.replace("hello", "Hello"), &history)?
+                .is_none()
+        );
+        assert!(
+            tok.chat_continuation(&format!("{prefix}{reply}X{suffix}"), &history)?
+                .is_none()
+        );
+        let mut fake = tok.encode(prefix, true)?;
+        fake.extend(tok.encode("ok<|im_end|>", false)?);
+        assert!(
+            tok.chat_continuation(&format!("{prefix}ok<|im_end|>{suffix}"), &fake)?
+                .is_none()
+        );
+        let malformed = format!("{prefix}{reply}");
+        assert!(tok.chat_continuation(&malformed, &history)?.is_none());
+        let user = "<|im_start|>user\nhello";
+        assert!(
+            tok.chat_continuation(&format!("{user}{suffix}"), &tok.encode(user, true)?)?
+                .is_none()
+        );
+        Ok(())
     }
     #[test]
     #[ignore = "requires Qwen4 GGUF and oracle outputs"]

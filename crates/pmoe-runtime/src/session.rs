@@ -16,6 +16,35 @@ pub struct Turn {
     pub decode_us: u64,
 }
 
+/// Rewind the most recent answer without storing another copy of the KV
+/// cache. The existing pages still contain the exact input prefix.
+#[derive(Default)]
+struct PromptState {
+    state: Vec<f32>,
+    pos: usize,
+    greedy: Option<u32>,
+}
+impl PromptState {
+    fn capture(&mut self, seq: &Sequence) {
+        self.pos = seq.pos();
+        self.greedy = seq.next_greedy;
+        seq.snapshot_state(&mut self.state);
+    }
+    fn rewind(&self, seq: &mut Sequence, prompt: &[u32]) -> bool {
+        if self.pos == 0
+            || self.pos > seq.pos()
+            || self.greedy.is_none()
+            || !prompt.starts_with(&seq.tokens()[..self.pos])
+        {
+            return false;
+        }
+        seq.rollback(self.pos, seq.capacity());
+        seq.restore_state(&self.state);
+        seq.next_greedy = self.greedy;
+        true
+    }
+}
+
 pub struct Session {
     pub model: Model,
     pub tokenizer: Tokenizer,
@@ -24,6 +53,8 @@ pub struct Session {
     epoch: u64,
     checkpoint: Option<Checkpoint>,
     invalid: bool,
+    saved: bool,
+    prompt_state: PromptState,
 }
 impl Session {
     pub fn new(
@@ -48,6 +79,8 @@ impl Session {
             epoch: 0,
             checkpoint,
             invalid: false,
+            saved: false,
+            prompt_state: PromptState::default(),
         })
     }
     pub fn sequence(&self) -> &Sequence {
@@ -58,6 +91,8 @@ impl Session {
     }
     pub fn reset(&mut self) {
         self.seq.reset();
+        self.saved = false;
+        self.prompt_state = PromptState::default();
         self.model.totals = std::array::from_fn(|layer| super::LayerMetrics {
             layer,
             ..Default::default()
@@ -70,21 +105,30 @@ impl Session {
     }
     pub fn save(&mut self) -> Result<SaveStats> {
         ensure!(!self.invalid, "cannot save an interrupted model step");
-        self.checkpoint
+        let checkpoint = self
+            .checkpoint
             .as_ref()
-            .context("no checkpoint directory")?
-            .save(&mut self.seq, self.epoch)
+            .context("no checkpoint directory")?;
+        // Expiration and idle callbacks often follow the successful turn save.
+        if self.saved && checkpoint.exists() {
+            return Ok(SaveStats {
+                pages_written: 0,
+                bytes_written: 0,
+                pruned: 0,
+            });
+        }
+        let stats = checkpoint.save(&mut self.seq, self.epoch)?;
+        self.saved = true;
+        Ok(stats)
     }
     pub fn restore(&mut self) -> Result<()> {
         let (s, epoch) = self
             .checkpoint
             .as_ref()
             .context("no checkpoint directory")?
-            .restore()?;
-        ensure!(
-            s.capacity() == self.seq.capacity(),
-            "different context capacity"
-        );
+            .restore_with_capacity(self.seq.capacity())?;
+        self.saved = true;
+        self.prompt_state = PromptState::default();
         self.seq = s;
         self.epoch = epoch;
         self.invalid = false;
@@ -94,6 +138,7 @@ impl Session {
         Ok(())
     }
     fn step(&mut self, id: u32, logits: bool) -> Result<()> {
+        self.saved = false;
         self.invalid = true;
         if let Some(d) = &mut self.draft {
             d.target_step(&mut self.model, &mut self.seq, id, logits)?;
@@ -107,6 +152,7 @@ impl Session {
         if ids.len() == 1 {
             return self.step(ids[0], logits);
         }
+        self.saved = false;
         self.invalid = true;
         if keep_draft && let Some(d) = &mut self.draft {
             d.target_batch(&mut self.model, &mut self.seq, ids, logits)?;
@@ -164,6 +210,16 @@ impl Session {
         result.extend_from_slice(&ids[from..]);
         Ok(result)
     }
+    pub fn tokenize_prompt(&self, text: &str, controls: bool, reserve: usize) -> Result<Vec<u32>> {
+        if controls
+            && !self.invalid
+            && let Some(ids) = self.tokenizer.chat_continuation(text, self.seq.tokens())?
+            && ids.len() <= self.seq.capacity().saturating_sub(reserve)
+        {
+            return Ok(ids);
+        }
+        self.tokenizer.encode(text, controls)
+    }
     pub fn prefill(&mut self, ids: &[u32], reserve: usize) -> Result<Turn> {
         self.prefill_until(ids, reserve, || false)
     }
@@ -184,24 +240,25 @@ impl Session {
             || self.seq.append_suffix(&fitted).is_none()
             || (self.seq.pos() == fitted.len() && self.seq.next_greedy.is_none())
         {
-            // DeltaNet cannot rewind like plain KV. Recover a saved prefix if
-            // possible, otherwise reconstruct the new epoch from its tokens.
-            let mut matched = false;
-            if let Some(cp) = &self.checkpoint
-                && let Ok((prior, epoch)) = cp.restore()
-                && prior.capacity() == self.seq.capacity()
-                && fitted.starts_with(prior.tokens())
-                && (prior.pos() < fitted.len() || prior.next_greedy.is_some())
+            if self.prompt_state.rewind(&mut self.seq, &fitted) {
+                self.saved = false;
+                self.invalid = false;
+                if let Some(d) = &mut self.draft {
+                    d.reset(self.seq.pos());
+                }
+            } else if !self.saved
+                && let Some(cp) = &self.checkpoint
+                && let Ok(Some((prior, epoch))) = cp.restore_prefix(self.seq.capacity(), &fitted)
             {
                 self.epoch = epoch;
                 self.seq = prior;
                 self.invalid = false;
-                matched = true;
+                self.saved = true;
+                self.prompt_state = PromptState::default();
                 if let Some(d) = &mut self.draft {
                     d.reset(self.seq.pos());
                 }
-            }
-            if !matched {
+            } else {
                 self.reset();
             }
         }
@@ -220,6 +277,12 @@ impl Session {
             // window would be evicted before the first proposal.
             let keep_draft = idx * 8 + chunk.len() > draft_start;
             self.step_batch(chunk, is_last, keep_draft)?;
+        }
+        // One rolling checkpoint is worthwhile on long multi-turn prompts.
+        // Never retain an interrupted prefill or a partially evaluated suffix.
+        if self.seq.pos() >= 256 && self.seq.pos() == fitted.len() && self.seq.next_greedy.is_some()
+        {
+            self.prompt_state.capture(&self.seq);
         }
         Ok(Turn {
             prefix,
@@ -253,6 +316,7 @@ impl Session {
             }
             let batch = if let Some(d) = &mut self.draft {
                 let before = d.policy.proposed;
+                self.saved = false;
                 self.invalid = true;
                 let (batch, _) =
                     d.verify(&mut self.model, &mut self.seq, anchor, remaining, stop)?;
@@ -280,6 +344,40 @@ impl Session {
         if self.checkpoint.is_some() {
             self.save()?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prompt_rewind_rejects_unrelated_edits_and_restores_the_last_page() -> Result<()> {
+        let mut seq = Sequence::new(512)?;
+        let mut bookmark = PromptState::default();
+        for i in 0..275u32 {
+            seq.store(0, &[i as f32; 512], &[1.; 512], &[2.; 128])?;
+            seq.commit_token(i)?;
+            seq.ple()[0] = i as f32;
+            seq.delta(13).0[10] = i as f32;
+            seq.next_greedy = Some(i + 1);
+            if i == 256 {
+                bookmark.capture(&seq);
+            }
+        }
+        let mut ids = seq.tokens()[..257].to_vec();
+        ids[42] = 99;
+        assert!(!bookmark.rewind(&mut seq, &ids));
+        assert_eq!(seq.pos(), 275);
+        ids[42] = 42;
+        ids.push(999);
+        assert!(bookmark.rewind(&mut seq, &ids));
+        assert_eq!(seq.pos(), 257);
+        assert_eq!(seq.next_greedy, Some(257));
+        assert_eq!(seq.ple()[0], 256.);
+        assert_eq!(seq.delta(13).0[10], 256.);
+        assert!(seq.kv(0, 257, 0, false).iter().all(|&b| b == 0));
+        assert!(seq.kv(0, 256, 0, false).iter().any(|&b| b != 0));
         Ok(())
     }
 }

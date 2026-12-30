@@ -127,6 +127,31 @@ impl Checkpoint {
         Ok(stats)
     }
     pub fn restore(&self) -> Result<(Sequence, u64)> {
+        self.load(None, None)?.context("checkpoint not available")
+    }
+    /// Capacity is a limit, not part of a token's recurrent or KV state.
+    /// Validate a new limit against the saved depth before allocating pages.
+    pub fn restore_with_capacity(&self, capacity: usize) -> Result<(Sequence, u64)> {
+        self.load(Some(capacity), None)?
+            .context("checkpoint exceeds requested capacity")
+    }
+    /// Prefix comparison precedes the large matrix and page reads. Successful
+    /// candidates still pass the complete manifest and page integrity checks.
+    pub fn restore_prefix(
+        &self,
+        capacity: usize,
+        prompt: &[u32],
+    ) -> Result<Option<(Sequence, u64)>> {
+        self.load(Some(capacity), Some(prompt))
+    }
+    pub fn exists(&self) -> bool {
+        self.dir.join("current.pstate").is_file()
+    }
+    fn load(
+        &self,
+        requested: Option<usize>,
+        prompt: Option<&[u32]>,
+    ) -> Result<Option<(Sequence, u64)>> {
         let mut f = File::open(self.dir.join("current.pstate"))?;
         let mut header = [0; HEADER];
         f.read_exact(&mut header)?;
@@ -138,7 +163,7 @@ impl Checkpoint {
         let capacity = u32::from_le_bytes(header[48..52].try_into()?) as usize;
         let count = u32::from_le_bytes(header[52..56].try_into()?) as usize;
         ensure!(
-            count <= capacity && capacity <= MAX_CTX,
+            count <= capacity && (1..=MAX_CTX).contains(&capacity),
             "invalid checkpoint depth"
         );
         let n = count.div_ceil(PAGE_TOKENS);
@@ -146,25 +171,39 @@ impl Checkpoint {
         ensure!(f.metadata()?.len() == len as u64, "checkpoint truncated");
         let mut h = blake3::Hasher::new();
         h.update(&header);
-        let mut seq = Sequence::new(capacity)?;
+        let new_capacity = requested.unwrap_or(capacity);
+        ensure!(
+            (1..=MAX_CTX).contains(&new_capacity),
+            "invalid context capacity"
+        );
+        if count > new_capacity || prompt.is_some_and(|ids| count > ids.len()) {
+            return Ok(None);
+        }
         let next = u32::from_le_bytes(header[56..60].try_into()?);
         ensure!(next == u32::MAX || next < 248320, "invalid next token");
-        seq.next_greedy = (next != u32::MAX).then_some(next);
-        for _ in 0..n {
-            let mut key = [0; 32];
-            f.read_exact(&mut key)?;
-            h.update(&key);
-            seq.hashes.push(key);
+        if prompt.is_some_and(|ids| count == ids.len() && next == u32::MAX) {
+            return Ok(None);
         }
+        let mut hashes = vec![[0u8; 32]; n];
+        f.read_exact(hashes.as_flattened_mut())?;
+        h.update(hashes.as_flattened());
         let mut buf = vec![0; 1 << 20];
         let data = &mut buf[..count * 4];
         f.read_exact(data)?;
         h.update(data);
-        for word in data.chunks_exact(4) {
+        let mut tokens = Vec::with_capacity(count);
+        for (index, word) in data.chunks_exact(4).enumerate() {
             let id = u32::from_le_bytes(word.try_into()?);
             ensure!(id < 248320, "token outside Qwen4 vocabulary");
-            seq.tokens.push(id);
+            if prompt.is_some_and(|ids| ids[index] != id) {
+                return Ok(None);
+            }
+            tokens.push(id);
         }
+        let mut seq = Sequence::new(new_capacity)?;
+        seq.tokens = tokens;
+        seq.hashes = hashes;
+        seq.next_greedy = (next != u32::MAX).then_some(next);
         for block in seq.state.iter_mut().flat_map(|s| s.chunks_mut(1 << 18)) {
             let data = &mut buf[..block.len() * 4];
             f.read_exact(data)?;
@@ -190,7 +229,7 @@ impl Checkpoint {
             seq.pages.push(Arc::new(data));
             seq.dirty.push(false);
         }
-        Ok((seq, epoch))
+        Ok(Some((seq, epoch)))
     }
 }
 #[cfg(test)]
@@ -210,6 +249,20 @@ mod tests {
         assert_eq!(cp.save(&mut seq, 6)?.pages_written, 2);
         // A partially written future generation must never supersede 'current'.
         fs::write(cp.dir.join("manifest.partial"), b"bad")?;
+        let mut longer = seq.tokens().to_vec();
+        longer.push(76);
+        assert!(cp.restore_prefix(64, &longer)?.is_none());
+        assert!(cp.restore_with_capacity(64).is_err());
+        assert!(cp.restore_prefix(128, seq.tokens())?.is_none()); // missing next token
+        let (mut grown, _) = cp.restore_prefix(4096, &longer)?.unwrap();
+        assert_eq!(grown.capacity(), 4096);
+        assert_eq!(grown.tokens(), seq.tokens());
+        assert_eq!(grown.delta(29).0[927], 123.5);
+        drop(grown);
+        let (smaller, _) = cp.restore_with_capacity(65)?;
+        assert_eq!(smaller.capacity(), 65);
+        assert_eq!(smaller.tokens(), seq.tokens());
+        drop(smaller);
         let (mut recovered, epoch) = cp.restore()?;
         assert_eq!(epoch, 6);
         assert_eq!(seq.tokens(), recovered.tokens());

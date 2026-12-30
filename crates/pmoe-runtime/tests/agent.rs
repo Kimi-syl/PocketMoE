@@ -79,3 +79,78 @@ fn dflash_and_resume() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Qwen4 and PLE, performs a real multi-turn prefill"]
+fn edited_agent_reply_reuses_prompt() -> Result<()> {
+    let mut model = Model::open(
+        env::var("PMOE_PACKED")?,
+        env::var("PMOE_PLE")?,
+        1536 << 20,
+        4,
+    )?;
+    model.prefetch = true;
+    let dir = tempfile::tempdir()?;
+    let mut session = pmoe_runtime::Session::new(model, 512, None, Some(dir.path()))?;
+    let prefix = format!(
+        "<|im_start|>user\n{}Copy the number 42.<|im_end|>\n<|im_start|>assistant\n",
+        "data ".repeat(256)
+    );
+    let prompt = session.tokenize_prompt(&prefix, true, 12)?;
+    assert!(prompt.len() >= 256);
+    let mut turn = session.prefill(&prompt, 12)?;
+    let mut raw = Vec::new();
+    session.generate(&mut turn, 6, |_, bytes| {
+        raw.extend_from_slice(bytes);
+        true
+    })?;
+    assert!(!turn.output.is_empty());
+    let original = session.sequence().tokens().to_vec();
+    let start = std::time::Instant::now();
+    let repeated = session.save()?;
+    assert_eq!(repeated.bytes_written, 0);
+    println!(
+        "redundant checkpoint skipped in {} us",
+        start.elapsed().as_micros()
+    );
+    let suffix = "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n";
+    let next = format!("{prefix}{}{suffix}", String::from_utf8(raw)?);
+    let ids = session.tokenize_prompt(&next, true, 12)?;
+    assert!(ids.starts_with(&original));
+    let append = session.prefill(&ids, 12)?;
+    assert_eq!(append.prefix, original.len());
+    println!(
+        "follow-up reused {} evaluated {}",
+        append.prefix, append.evaluated
+    );
+    // Restore the last durable turn and return to its exact continuation.
+    session.restore()?;
+    assert_eq!(session.sequence().tokens(), original);
+    let mut resumed = session.prefill(&ids, 12)?;
+    session.generate(&mut resumed, 4, |_, _| true)?;
+    let edit = session.tokenize_prompt(&format!("{next}42{suffix}"), true, 12)?;
+    let changed = session.prefill(&edit, 12)?;
+    assert_eq!(changed.prefix, ids.len());
+    assert_eq!(changed.evaluated, edit.len() - ids.len());
+    println!(
+        "edited continuation reused {} evaluated {}",
+        changed.prefix, changed.evaluated
+    );
+    let predicted = session.sequence().next_greedy;
+    let mut cold = session.sequence().clone();
+    cold.reset();
+    for chunk in edit.chunks(8) {
+        let hs = session
+            .model
+            .trace_batch(&mut cold, chunk, None, |_, _| {})?;
+        if cold.pos() == edit.len() {
+            let logits = session.model.logits_for(hs.last().unwrap())?;
+            assert_eq!(predicted, Some(greedy(&logits)?));
+        }
+    }
+    let (mut a, mut b) = (vec![], vec![]);
+    cold.snapshot_state(&mut a);
+    session.sequence().snapshot_state(&mut b);
+    assert!(a == b, "edited continuation differs from cold replay");
+    Ok(())
+}
