@@ -26,6 +26,7 @@ pub struct BatchTrace {
     state: pmoe_memory::RecurrentSnapshot,
     ple: Vec<Vec<f32>>,
     delta: Vec<Vec<DeltaReplay>>,
+    metal: Vec<pmoe_metal::DeltaTape>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -197,6 +198,10 @@ impl Model {
         let save = b.saturating_sub(1);
         if let Some(ref mut tr) = trace {
             tr.state.begin(seq)?;
+            tr.metal.resize_with(30, Default::default);
+            for record in &mut tr.metal {
+                record.clear();
+            }
             if tr.ple.len() < save {
                 tr.ple.resize_with(save, Vec::new);
             }
@@ -292,7 +297,7 @@ impl Model {
                                     slot,
                                     &l.moe,
                                     next,
-                                    trace.as_deref_mut().map(|tr| &mut tr.delta[slot]),
+                                    trace.as_deref_mut().map(|tr| &mut tr.metal[slot]),
                                 );
                                 if let Some(res) = gpu_res {
                                     if let Some(tr) = &mut trace {
@@ -358,7 +363,9 @@ impl Model {
                                         next_delta,
                                         state,
                                         routers,
-                                        save_replay: trace.is_some(),
+                                        replay: trace
+                                            .as_deref_mut()
+                                            .map(|tr| &mut tr.metal[next_slot]),
                                     }
                                 } else {
                                     ChainNext::None
@@ -415,16 +422,6 @@ impl Model {
                         if let Some(ref mut tr) = trace {
                             let next_slot = (i + 1) - (i + 1) / 4;
                             tr.state.after_gpu(seq, next_slot);
-                            let rep = &mut tr.delta[next_slot];
-                            if rep.len() < save {
-                                rep.resize_with(save, DeltaReplay::default);
-                            }
-                            for (dst, (qkv, ba)) in rep
-                                .iter_mut()
-                                .zip(res.replay_qkv.into_iter().zip(res.replay_ba))
-                            {
-                                dst.set(qkv, ba);
-                            }
                         }
                         let mut scores = res.projected.into_iter();
                         pending = PendingNext::DeltaFfn {
@@ -508,9 +505,23 @@ impl Model {
         for t in 0..accepted {
             self.ple.replay(seq, &trace.ple[t]);
         }
+        if accepted == 0 {
+            return;
+        }
+        use rayon::prelude::*;
+        let gpu: Vec<_> = seq
+            .deltas_mut()
+            .zip(&trace.metal)
+            .filter(|(_, r)| r.recorded() > 0)
+            .collect();
+        gpu.into_par_iter()
+            .for_each(|((state, hist), r)| r.apply(state, hist, accepted));
         for (i, l) in self.layers.iter().enumerate() {
             if let Attention::Delta(d) = &l.attn {
                 let slot = i - i / 4;
+                if trace.metal[slot].recorded() > 0 {
+                    continue;
+                }
                 for t in 0..accepted {
                     d.replay(seq, slot, &trace.delta[slot][t]);
                 }

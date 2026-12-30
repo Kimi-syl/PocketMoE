@@ -366,7 +366,7 @@ pub(crate) enum ChainNext<'a> {
         next_delta: pmoe_metal::DeltaLayer<'a>,
         state: pmoe_metal::DeltaUpdate<'a>,
         routers: Vec<pmoe_metal::Projection<'a>>,
-        save_replay: bool,
+        replay: Option<&'a mut pmoe_metal::DeltaTape>,
     },
     Mixer {
         next_mix: pmoe_metal::Mixer<'a>,
@@ -785,7 +785,7 @@ impl Moe {
                         next_delta,
                         state,
                         routers,
-                        save_replay,
+                        replay,
                     } => {
                         if let Ok(res) = pmoe_metal::moe_and_delta(
                             &refs,
@@ -797,7 +797,7 @@ impl Moe {
                             state,
                             &routers,
                             true,
-                            save_replay,
+                            replay,
                         ) {
                             return Ok(ChainOutcome::Delta(res));
                         }

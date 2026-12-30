@@ -198,6 +198,10 @@ impl Sequence {
         assert!(i < 30);
         self.state[i].split_at_mut(DELTA)
     }
+    /// Disjoint heads and histories for parallel speculative state repair.
+    pub fn deltas_mut(&mut self) -> impl Iterator<Item = (&mut [f32], &mut [f32])> {
+        self.state[..30].iter_mut().map(|s| s.split_at_mut(DELTA))
+    }
     pub fn delta_update(&mut self, i: usize) -> Option<pmoe_metal::DeltaUpdate<'_>> {
         assert!(i < 30);
         let staged = self.spare.as_mut()?;

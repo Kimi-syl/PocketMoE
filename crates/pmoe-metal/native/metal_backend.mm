@@ -43,7 +43,7 @@ struct DeltaSpec {
     MixerSpec ffnMix;
 };
 struct DeltaStepParams {
-    uint32_t tokens, saveReplay;
+    uint32_t tokens, replayCount;
 };
 struct ExpertRun { uint64_t weight; uint32_t first, count; };
 static_assert(sizeof(ExpertRun) == 16 && 768 + 64 * sizeof(ExpertRun) <= 4096);
@@ -99,7 +99,7 @@ id<MTLComputePipelineState> psoDeltaConv, psoDeltaRecur, psoDeltaGate;
 id<MTLBuffer> grids, activation, scales, output;
 id<MTLBuffer> moeGate, moeUp, moeMidQ, moeMidD, moeDown;
 id<MTLBuffer> mixIn, mixNorm, moeMeta;
-id<MTLBuffer> deltaQkvz, deltaBa, deltaConv, deltaFactors, deltaMid, deltaInject, deltaReplayQkv, moePostHs;
+id<MTLBuffer> deltaQkvz, deltaBa, deltaConv, deltaFactors, deltaMid, deltaInject, dummyTape, moePostHs;
 std::mutex lock;
 // Each synchronous call reports on the submitting thread, including Rayon workers.
 thread_local char lastError[512] = {};
@@ -302,12 +302,12 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         deltaFactors = [device newBufferWithLength:8 * 64 * sizeof(float) options:MTLResourceStorageModePrivate];
         deltaMid   = [device newBufferWithLength:8 * 4096 * sizeof(float) options:MTLResourceStorageModePrivate];
         deltaInject = [device newBufferWithLength:8 * 4 * sizeof(float) options:MTLResourceStorageModePrivate];
-        deltaReplayQkv = [device newBufferWithLength:8 * 8192 * sizeof(float) options:MTLResourceStorageModeShared];
+        dummyTape = [device newBufferWithLength:256 options:MTLResourceStorageModePrivate];
         moePostHs  = [device newBufferWithLength:8 * 8192 * sizeof(float) options:MTLResourceStorageModeShared];
         return queue && grids && activation && scales && output &&
                moeGate && moeUp && moeMidQ && moeMidD && moeDown &&
                mixIn && mixNorm && moeMeta &&
-               deltaQkvz && deltaBa && deltaConv && deltaFactors && deltaMid && deltaInject && deltaReplayQkv && moePostHs;
+               deltaQkvz && deltaBa && deltaConv && deltaFactors && deltaMid && deltaInject && dummyTape && moePostHs;
     }
 }
 
@@ -730,7 +730,7 @@ void encodeDeltaLayerStages(
     id<MTLBuffer> stateBuf, id<MTLBuffer> stagedBuf,
     const Projection *projections, size_t count, const size_t *offsets,
     size_t tokenCount, size_t injectByteOffset,
-    bool ffnNeed256, bool ffnNeed32, bool wantReplay)
+    bool ffnNeed256, bool ffnNeed32, id<MTLBuffer> tape, uint32_t replayCount)
 {
     // Stage A: attn_mix -> deltaInject + quantized mixed.
     bool attnNeed32 = (spec->qkvzKind == 8) || (spec->baKind == 8);
@@ -745,7 +745,7 @@ void encodeDeltaLayerStages(
 
     // Stage C: three dispatches for the batch, independent of draft length.
     id<MTLBuffer> paramsBuf = (__bridge id<MTLBuffer>)spec->paramsHandle;
-    DeltaStepParams dp = {uint32_t(tokenCount), wantReplay ? 1u : 0u};
+    DeltaStepParams dp = {uint32_t(tokenCount), replayCount};
     auto dispatch = [&](size_t threads) {
         [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -756,7 +756,7 @@ void encodeDeltaLayerStages(
     [encoder setBuffer:deltaQkvz offset:0 atIndex:0];
     [encoder setBuffer:stateBuf offset:0 atIndex:1];
     [encoder setBuffer:paramsBuf offset:0 atIndex:2];
-    [encoder setBuffer:deltaReplayQkv offset:0 atIndex:3];
+    [encoder setBuffer:(tape ?: dummyTape) offset:0 atIndex:3];
     [encoder setBytes:&dp length:sizeof(dp) atIndex:4];
     [encoder setBuffer:stagedBuf offset:0 atIndex:5];
     [encoder setBuffer:deltaConv offset:0 atIndex:6];
@@ -771,6 +771,7 @@ void encodeDeltaLayerStages(
     [encoder setBuffer:stagedBuf offset:0 atIndex:3];
     [encoder setBuffer:deltaMid offset:0 atIndex:4];
     [encoder setBytes:&dp length:sizeof(dp) atIndex:5];
+    [encoder setBuffer:(tape ?: dummyTape) offset:0 atIndex:6];
     dispatch(4096 * 32);
 
     [encoder setComputePipelineState:psoDeltaGate];
@@ -1031,7 +1032,7 @@ extern "C" bool pm_gpu_delta_layer(
     const Projection *projections, size_t count,
     float *xIn, size_t tokenCount,
     float *mixedOut, float *injectOut,
-    float *replayQkvOut, float *replayBaOut,
+    void *tapeHandle, uint32_t replayCount,
     uint64_t *ns)
 {
     @autoreleasepool {
@@ -1061,10 +1062,12 @@ extern "C" bool pm_gpu_delta_layer(
 
         id<MTLBuffer> stateBuf = (__bridge id<MTLBuffer>)stateHandle;
         id<MTLBuffer> stagedBuf = (__bridge id<MTLBuffer>)stagedHandle;
-        const bool wantReplay = (replayQkvOut != nullptr && replayBaOut != nullptr);
+        id<MTLBuffer> tape = (__bridge id<MTLBuffer>)tapeHandle;
+        if (replayCount > tokenCount || (replayCount && (!tape ||
+            tape.length < size_t(replayCount) * 14368 * sizeof(float)))) return false;
         encodeDeltaLayerStages(encoder, spec, stateBuf, stagedBuf,
                                projections, count, offsets, tokenCount, injectByteOffset,
-                               ffnNeed256, ffnNeed32, wantReplay);
+                               ffnNeed256, ffnNeed32, tape, replayCount);
 
         [encoder endEncoding];
         if (!finish(command, "delta_layer", ns)) return false;
@@ -1074,10 +1077,6 @@ extern "C" bool pm_gpu_delta_layer(
         for (size_t i = 0; i < count; ++i) {
             std::memcpy(projections[i].result, (char *)output.contents + offsets[i],
                         tokenCount * projections[i].rows * sizeof(float));
-        }
-        if (wantReplay && tokenCount > 1) {
-            std::memcpy(replayQkvOut, deltaReplayQkv.contents, (tokenCount - 1) * 8192 * sizeof(float));
-            std::memcpy(replayBaOut, deltaBa.contents, (tokenCount - 1) * 64 * sizeof(float));
         }
         return true;
     }
@@ -1093,7 +1092,7 @@ extern "C" bool pm_gpu_moe_delta(
     const Projection *projections, size_t count,
     float *xIn, float *postHsOut,
     float *mixedOut, float *injectOut,
-    float *replayQkvOut, float *replayBaOut,
+    void *tapeHandle, uint32_t replayCount,
     uint64_t *ns)
 {
     @autoreleasepool {
@@ -1149,10 +1148,12 @@ extern "C" bool pm_gpu_moe_delta(
         // 3. Next layer full DeltaNet attention + ffn_mix + routers in the SAME command buffer.
         id<MTLBuffer> stateBuf = (__bridge id<MTLBuffer>)stateHandle;
         id<MTLBuffer> stagedBuf = (__bridge id<MTLBuffer>)stagedHandle;
-        const bool wantReplay = (replayQkvOut != nullptr && replayBaOut != nullptr);
+        id<MTLBuffer> tape = (__bridge id<MTLBuffer>)tapeHandle;
+        if (replayCount > tokenCount || (replayCount && (!tape ||
+            tape.length < size_t(replayCount) * 14368 * sizeof(float)))) return false;
         encodeDeltaLayerStages(encoder, nextSpec, stateBuf, stagedBuf,
                                projections, count, offsets, tokenCount, injectByteOffset,
-                               ffnNeed256, ffnNeed32, wantReplay);
+                               ffnNeed256, ffnNeed32, tape, replayCount);
 
         [encoder endEncoding];
         if (!finish(command, "moe_delta", ns)) return false;
@@ -1165,10 +1166,6 @@ extern "C" bool pm_gpu_moe_delta(
         for (size_t i = 0; i < count; ++i) {
             std::memcpy(projections[i].result, (char *)output.contents + offsets[i],
                         tokenCount * projections[i].rows * sizeof(float));
-        }
-        if (wantReplay && tokenCount > 1) {
-            std::memcpy(replayQkvOut, deltaReplayQkv.contents, (tokenCount - 1) * 8192 * sizeof(float));
-            std::memcpy(replayBaOut, deltaBa.contents, (tokenCount - 1) * 64 * sizeof(float));
         }
         return true;
     }

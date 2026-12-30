@@ -9,12 +9,6 @@ pub struct DeltaReplay {
     qkv: Vec<f32>,
     ba: Vec<f32>,
 }
-impl DeltaReplay {
-    pub(crate) fn set(&mut self, qkv: Vec<f32>, ba: Vec<f32>) {
-        self.qkv = qkv;
-        self.ba = ba;
-    }
-}
 pub struct Delta {
     qkvz: Matrix,
     ba: Matrix,
@@ -150,7 +144,7 @@ impl Delta {
         slot: usize,
         cur: &crate::Moe,
         next: Option<&crate::Moe>,
-        replays: Option<&mut Vec<DeltaReplay>>,
+        replay: Option<&mut pmoe_metal::DeltaTape>,
     ) -> Option<(
         Vec<Vec<f32>>,
         Vec<Vec<f32>>,
@@ -166,25 +160,11 @@ impl Delta {
             .collect();
 
         let refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
-        let save_replay = replays.is_some();
         let result = layer
-            .run(&refs, seq.delta_update(slot)?, &routers, save_replay)
+            .run(&refs, seq.delta_update(slot)?, &routers, replay)
             .ok()?;
         for (dst, src) in hs.iter_mut().zip(result.hs) {
             *dst = src;
-        }
-        if let Some(rep) = replays {
-            let save = hs.len().saturating_sub(1);
-            if rep.len() < save {
-                rep.resize_with(save, DeltaReplay::default);
-            }
-            for (dst, (qkv, ba)) in rep
-                .iter_mut()
-                .zip(result.replay_qkv.into_iter().zip(result.replay_ba))
-            {
-                dst.qkv = qkv;
-                dst.ba = ba;
-            }
         }
         let mut scores = result.projected.into_iter();
         Some((

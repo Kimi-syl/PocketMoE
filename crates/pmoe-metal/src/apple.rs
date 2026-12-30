@@ -145,8 +145,8 @@ unsafe extern "C" {
         token_count: usize,
         mixed_out: *mut f32,
         inject_out: *mut f32,
-        replay_qkv_out: *mut f32,
-        replay_ba_out: *mut f32,
+        tape: *mut c_void,
+        replay_count: u32,
         time: *mut u64,
     ) -> bool;
     fn pm_gpu_moe_delta(
@@ -165,8 +165,8 @@ unsafe extern "C" {
         post_hs_out: *mut f32,
         mixed_out: *mut f32,
         inject_out: *mut f32,
-        replay_qkv_out: *mut f32,
-        replay_ba_out: *mut f32,
+        tape: *mut c_void,
+        replay_count: u32,
         time: *mut u64,
     ) -> bool;
     fn pm_gpu_moe_mixer(
@@ -534,13 +534,32 @@ pub(super) fn dispatch_mixer(
     })
 }
 
+fn tape_output(tape: Option<&mut DeltaTape>, n: usize) -> Result<(*mut c_void, u32)> {
+    let Some(t) = tape else {
+        return Ok((std::ptr::null_mut(), 0));
+    };
+    t.clear();
+    let count = if t.include_final {
+        n
+    } else {
+        n.saturating_sub(1)
+    };
+    if count == 0 {
+        return Ok((std::ptr::null_mut(), 0));
+    }
+    if t.data.as_ref().is_none_or(|b| b.len() < count * TAPE_ROW) {
+        t.data = Some(FloatBuffer::zeros(count * TAPE_ROW)?);
+    }
+    Ok((float_handle(t.data.as_ref().unwrap())?, count.try_into()?))
+}
+
 pub(super) fn dispatch_delta_layer(
     layer: &DeltaLayer<'_>,
     xs: &[&[f32]],
     state: &FloatBuffer,
     staged: &mut FloatBuffer,
     projections: &[Projection<'_>],
-    save_replay: bool,
+    mut tape: Option<&mut DeltaTape>,
 ) -> Result<DeltaLayerResult> {
     let n = xs.len();
     let mut input = xs.concat();
@@ -586,9 +605,7 @@ pub(super) fn dispatch_delta_layer(
         ssm_out_stride: layer.ssm_out_kind.bytes(4096)?.try_into()?,
         ffn_mix: make_mix(&layer.ffn_mix)?,
     };
-    let save_count = if save_replay { n.saturating_sub(1) } else { 0 };
-    let mut replay_qkv = vec![0f32; save_count * 8192];
-    let mut replay_ba = vec![0f32; save_count * 64];
+    let (record, rows) = tape_output(tape.as_deref_mut(), n)?;
     let mut ns = 0u64;
     ensure!(
         unsafe {
@@ -602,16 +619,8 @@ pub(super) fn dispatch_delta_layer(
                 n,
                 mixed.as_mut_ptr(),
                 inject.as_mut_ptr(),
-                if save_count > 0 {
-                    replay_qkv.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
-                if save_count > 0 {
-                    replay_ba.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
+                record,
+                rows,
                 &mut ns,
             )
         },
@@ -632,6 +641,9 @@ pub(super) fn dispatch_delta_layer(
         rows.push(last);
         rows
     };
+    if let Some(t) = tape {
+        t.valid = rows as usize;
+    }
     Ok(DeltaLayerResult {
         hs: split(input, 8192),
         post_moe_hs: None,
@@ -642,8 +654,6 @@ pub(super) fn dispatch_delta_layer(
             .zip(projections)
             .map(|(v, p)| split(v, p.rows))
             .collect(),
-        replay_qkv: split(replay_qkv, 8192),
-        replay_ba: split(replay_ba, 64),
     })
 }
 
@@ -780,7 +790,7 @@ pub(super) fn dispatch_moe_and_delta(
     staged: &mut FloatBuffer,
     projections: &[Projection<'_>],
     save_post_hs: bool,
-    save_replay: bool,
+    mut tape: Option<&mut DeltaTape>,
 ) -> Result<DeltaLayerResult> {
     let n = hs.len();
     let (routed_inputs, shared_inputs, raw_tasks, raw_shared) =
@@ -823,9 +833,7 @@ pub(super) fn dispatch_moe_and_delta(
         ssm_out_stride: next_delta.ssm_out_kind.bytes(4096)?.try_into()?,
         ffn_mix: make_raw_mix(&next_delta.ffn_mix)?,
     };
-    let save_count = if save_replay { n.saturating_sub(1) } else { 0 };
-    let mut replay_qkv = vec![0f32; save_count * 8192];
-    let mut replay_ba = vec![0f32; save_count * 64];
+    let (record, rows) = tape_output(tape.as_deref_mut(), n)?;
     let mut ns = 0u64;
     ensure!(
         unsafe {
@@ -851,16 +859,8 @@ pub(super) fn dispatch_moe_and_delta(
                 },
                 mixed.as_mut_ptr(),
                 inject.as_mut_ptr(),
-                if save_count > 0 {
-                    replay_qkv.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
-                if save_count > 0 {
-                    replay_ba.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
+                record,
+                rows,
                 &mut ns,
             )
         },
@@ -868,6 +868,9 @@ pub(super) fn dispatch_moe_and_delta(
         command_error()
     );
     GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    if let Some(t) = tape {
+        t.valid = rows as usize;
+    }
     Ok(DeltaLayerResult {
         hs: split_rows(input, 8192),
         post_moe_hs: save_post_hs.then(|| split_rows(post_hs, 8192)),
@@ -878,8 +881,6 @@ pub(super) fn dispatch_moe_and_delta(
             .zip(projections)
             .map(|(v, p)| split_rows(v, p.rows))
             .collect(),
-        replay_qkv: split_rows(replay_qkv, 8192),
-        replay_ba: split_rows(replay_ba, 64),
     })
 }
 

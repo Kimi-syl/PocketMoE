@@ -28,7 +28,7 @@ struct MixerCombineParams {
 };
 
 struct DeltaStepParams {
-    uint tokens, saveReplay;
+    uint tokens, replayCount;
 };
 
 inline short4 load_short4_u(device const uchar *p) {
@@ -1191,7 +1191,7 @@ kernel void pmoe_delta_conv_norm(
     device const float *raw [[buffer(0)]],
     device const float *live [[buffer(1)]],
     device const float *paramsBuf [[buffer(2)]],
-    device float *replayQkv [[buffer(3)]],
+    device float *tape [[buffer(3)]],
     constant DeltaStepParams &p [[buffer(4)]],
     device float *staged [[buffer(5)]],
     device float *normalized [[buffer(6)]],
@@ -1210,7 +1210,9 @@ kernel void pmoe_delta_conv_norm(
         float beta = 1.0f / (1.0f + precise::exp(-ba[t * 64 + lane]));
         float a = ba[t * 64 + 32 + lane] + paramsBuf[32 + lane];
         float sp = a > 20.0f ? a : precise::log(1.0f + precise::exp(a));
-        factors[t * 32 + lane] = float2(beta, precise::exp(paramsBuf[lane] * sp));
+        float decay = precise::exp(paramsBuf[lane] * sp);
+        factors[t * 32 + lane] = float2(beta, decay);
+        if (t < p.replayCount) tape[t * 14368 + 14336 + lane] = decay;
     }
     float v[4];
     for (uint k = 0; k < 4; ++k) {
@@ -1223,9 +1225,8 @@ kernel void pmoe_delta_conv_norm(
             next[i] = h1;
             next[8192 + i] = h2;
             next[16384 + i] = x;
-        } else if (p.saveReplay) {
-            replayQkv[t * 8192 + i] = x;
         }
+        if (t < p.replayCount) tape[t * 14368 + i] = x;
         float acc = fma(x, convW[4 * i + 3],
                     fma(h2, convW[4 * i + 2],
                     fma(h1, convW[4 * i + 1], h0 * convW[4 * i])));
@@ -1240,6 +1241,9 @@ kernel void pmoe_delta_conv_norm(
     }
     for (uint k = 0; k < 4; ++k) {
         normalized[t * 8192 + base + k * 32 + lane] = v[k];
+        if (t < p.replayCount && sg >= 16 && sg < 32) {
+            tape[t * 14368 + 8192 + base - 2048 + k * 32 + lane] = v[k];
+        }
     }
 }
 
@@ -1252,6 +1256,7 @@ kernel void pmoe_delta_recur(
     device float4 *staged [[buffer(3)]],
     device float *deltaMid [[buffer(4)]],
     constant DeltaStepParams &p [[buffer(5)]],
+    device float *tape [[buffer(6)]],
     uint tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
@@ -1266,6 +1271,7 @@ kernel void pmoe_delta_recur(
         r *= f.y;
         float dk = simd_sum(fma(r.x, k.x, fma(r.y, k.y, fma(r.z, k.z, r.w * k.w))));
         float d = f.x * (qkv[4096 + sg] - dk);
+        if (t < p.replayCount && lane == 0) tape[t * 14368 + 10240 + sg] = d;
         r = fma(float4(d), k, r);
         float dq = simd_sum(fma(r.x, q.x, fma(r.y, q.y, fma(r.z, q.z, r.w * q.w))));
         if (lane == 0) deltaMid[t * 4096 + sg] = dq * 0.08838834764831845f;

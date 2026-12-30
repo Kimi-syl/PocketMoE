@@ -847,11 +847,12 @@ fn fused_delta_layer_matches_cpu() -> Result<()> {
         let xs: Vec<&[f32]> = streams[..n].iter().map(Vec::as_slice).collect();
         let mut gpu_state = FloatBuffer::from_slice(&init_state)?;
         staged.fill(f32::NAN);
+        let mut tape = pmoe_metal::DeltaTape::full();
         let gpu_res = delta_layer.run(
             &xs,
             pmoe_metal::DeltaUpdate::new(&mut gpu_state, &mut staged),
             &routers,
-            n > 1,
+            Some(&mut tape),
         )?;
 
         assert_eq!(
@@ -1011,19 +1012,27 @@ fn fused_delta_layer_matches_cpu() -> Result<()> {
                 assert_close(
                     "delta replay qkv",
                     &ref_replay_qkv[t],
-                    &gpu_res.replay_qkv[t],
-                    1e-5,
-                    0.999999,
-                );
-                assert_close(
-                    "delta replay ba",
-                    &step1.projected[1][t],
-                    &gpu_res.replay_ba[t],
+                    tape.input(t),
                     1e-5,
                     0.999999,
                 );
             }
         }
+        let mut replayed = init_state.clone();
+        let (state, hist) = replayed.split_at_mut(32 * 128 * 128);
+        // Sizes 1 and 2 also exercise retaining part of the previous history.
+        assert_eq!(tape.recorded(), n);
+        tape.apply(state, hist, n);
+        let changed = gpu_state
+            .iter()
+            .zip(&replayed)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!("delta replay n={n} changed={changed}");
+        assert_eq!(
+            changed, 0,
+            "GPU replay did not reproduce the committed state"
+        );
         // Timing comparison on Apple GPU: 1 fused GPU DeltaNet layer vs 2 Metal commands (without CPU Delta!).
         let mut samples = [Vec::new(), Vec::new()];
         for round in 0..10 {
@@ -1044,7 +1053,7 @@ fn fused_delta_layer_matches_cpu() -> Result<()> {
                         &xs,
                         pmoe_metal::DeltaUpdate::new(&mut gpu_state, &mut staged),
                         &routers,
-                        false,
+                        None,
                     )?);
                 }
                 if round > 0 {
@@ -1263,10 +1272,11 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
             &ref_post_refs,
             pmoe_metal::DeltaUpdate::new(&mut ref_state, &mut staged),
             &routers,
-            n > 1,
+            None,
         )?;
 
         let mut chained_state = FloatBuffer::from_slice(&init_state)?;
+        let mut chained_tape = pmoe_metal::DeltaTape::full();
         let chained_delta = moe_and_delta(
             &moe_xs,
             &tasks,
@@ -1277,8 +1287,18 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
             pmoe_metal::DeltaUpdate::new(&mut chained_state, &mut staged),
             &routers,
             true,
-            n > 1,
+            Some(&mut chained_tape),
         )?;
+        let mut restored = init_state.clone();
+        let (state, hist) = restored.split_at_mut(32 * 128 * 128);
+        chained_tape.apply(state, hist, n);
+        assert!(
+            restored
+                .iter()
+                .zip(&*chained_state)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "chained replay diverged n={n}"
+        );
         let chained_post = chained_delta.post_moe_hs.as_ref().unwrap();
         for t in 0..n {
             assert_close(
@@ -1377,7 +1397,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
                         &tr,
                         pmoe_metal::DeltaUpdate::new(&mut ref_state, &mut staged),
                         &routers,
-                        false,
+                        None,
                     )?);
                 } else {
                     std::hint::black_box(moe_and_delta(
@@ -1390,7 +1410,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
                         pmoe_metal::DeltaUpdate::new(&mut chained_state, &mut staged),
                         &routers,
                         true,
-                        false,
+                        None,
                     )?);
                 }
                 if round > 0 {

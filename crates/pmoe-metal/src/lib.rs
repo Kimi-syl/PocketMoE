@@ -610,14 +610,127 @@ pub struct DeltaLayer<'a> {
     pub ffn_mix: Mixer<'a>,
 }
 
+/// For each draft position, retain the original convolution input, the
+/// normalized key, row innovations and head decays. These are the *actual*
+/// operands used on Metal. Recomputing sigmoid/softplus or the SIMD reductions
+/// on CPU can change the next token after a rejection.
+const TAPE_ROW: usize = 8192 + 2048 + 4096 + 32;
+
+#[derive(Default)]
+pub struct DeltaTape {
+    data: Option<FloatBuffer>,
+    valid: usize,
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    include_final: bool,
+}
+impl DeltaTape {
+    /// Also record the final row, for comparing a full replay to live state.
+    /// Normal verification can only reject before that row.
+    pub fn full() -> Self {
+        Self {
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            include_final: true,
+            ..Self::default()
+        }
+    }
+    pub fn clear(&mut self) {
+        self.valid = 0;
+    }
+    pub fn recorded(&self) -> usize {
+        self.valid
+    }
+    fn row(&self, t: usize) -> &[f32] {
+        assert!(t < self.valid);
+        &self.data.as_ref().unwrap()[t * TAPE_ROW..(t + 1) * TAPE_ROW]
+    }
+    pub fn input(&self, t: usize) -> &[f32] {
+        &self.row(t)[..8192]
+    }
+    /// Restore an accepted prefix from the state preceding the batch. Keep
+    /// each row hot while applying consecutive updates, in the shader's order.
+    pub fn apply(&self, state: &mut [f32], hist: &mut [f32], count: usize) {
+        assert!(count <= self.valid && state.len() == 32 * 128 * 128 && hist.len() == 3 * 8192);
+        if count == 0 {
+            return;
+        }
+        let keep = 3usize.saturating_sub(count);
+        if keep > 0 {
+            hist.copy_within(count * 8192.., 0);
+        }
+        for (i, t) in (count.saturating_sub(3)..count).enumerate() {
+            hist[(i + keep) * 8192..(i + keep + 1) * 8192].copy_from_slice(self.input(t));
+        }
+        let steps = &self.data.as_ref().unwrap()[..count * TAPE_ROW];
+        for (h, head) in state.chunks_exact_mut(128 * 128).enumerate() {
+            for step in steps.chunks_exact(TAPE_ROW) {
+                let at = 8192 + (h % 16) * 128;
+                let key = &step[at..at + 128];
+                let start = 10240 + h * 128;
+                let decay = step[14336 + h];
+                for (row, &d) in head.chunks_exact_mut(128).zip(&step[start..start + 128]) {
+                    for (r, &k) in row.iter_mut().zip(key) {
+                        *r = d.mul_add(k, *r * decay);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn delta_tape_preserves_prefix_order_and_convolution_history() -> Result<()> {
+    let mut entries = FloatBuffer::zeros(TAPE_ROW * 7)?;
+    for t in 0..7 {
+        let step = &mut entries[t * TAPE_ROW..(t + 1) * TAPE_ROW];
+        step[..8192].fill(10. + t as f32);
+        for (i, k) in step[8192..10240].iter_mut().enumerate() {
+            *k = (t + i + 1) as f32 * 0.0001;
+        }
+        for (i, d) in step[10240..14336].iter_mut().enumerate() {
+            *d = (t + i) as f32 * 0.01;
+        }
+        for (i, decay) in step[14336..].iter_mut().enumerate() {
+            *decay = (1. + (i + t) as f32) * 0.01;
+        }
+    }
+    let tape = DeltaTape {
+        data: Some(entries),
+        valid: 7,
+        ..Default::default()
+    };
+    let mut expected = vec![0.5f32; 32 * 128 * 128];
+    let original: Vec<f32> = (1..=3)
+        .flat_map(|v| std::iter::repeat_n(v as f32, 8192))
+        .collect();
+    let mut history = original.clone();
+    for count in 0..=7 {
+        if count > 0 {
+            let t = count - 1;
+            for (idx, v) in expected.iter_mut().enumerate() {
+                let h = idx / (128 * 128);
+                let decay = (1. + (h + t) as f32) * 0.01;
+                let k = (t + (h % 16) * 128 + idx % 128 + 1) as f32 * 0.0001;
+                let d = (t + idx / 128) as f32 * 0.01;
+                *v = d.mul_add(k, *v * decay);
+            }
+            history.rotate_left(8192);
+            history[16384..].fill(10. + t as f32);
+        }
+        let mut live = vec![0.5; expected.len()];
+        let mut hist = original.clone();
+        tape.apply(&mut live, &mut hist, count);
+        assert_eq!(live, expected);
+        assert_eq!(hist, history);
+    }
+    Ok(())
+}
+
 pub struct DeltaLayerResult {
     pub hs: Vec<Vec<f32>>,
     pub post_moe_hs: Option<Vec<Vec<f32>>>,
     pub ffn_mixed: Vec<Vec<f32>>,
     pub ffn_inject: Vec<Vec<f32>>,
     pub projected: Vec<Vec<Vec<f32>>>,
-    pub replay_qkv: Vec<Vec<f32>>,
-    pub replay_ba: Vec<Vec<f32>>,
 }
 
 impl DeltaLayer<'_> {
@@ -682,20 +795,20 @@ impl DeltaLayer<'_> {
         xs: &[&[f32]],
         state: DeltaUpdate<'_>,
         projections: &[Projection<'_>],
-        save_replay: bool,
+        replay: Option<&mut DeltaTape>,
     ) -> Result<DeltaLayerResult> {
         self.validate(xs, &state, projections)?;
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         {
             state.execute(|live, staged| {
                 measured(|| {
-                    apple::dispatch_delta_layer(self, xs, live, staged, projections, save_replay)
+                    apple::dispatch_delta_layer(self, xs, live, staged, projections, replay)
                 })
             })
         }
         #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
         {
-            let _ = (xs, state, projections, save_replay);
+            let _ = (xs, state, projections, replay);
             anyhow::bail!("no Metal device")
         }
     }
@@ -713,7 +826,7 @@ pub fn moe_and_delta(
     state: DeltaUpdate<'_>,
     projections: &[Projection<'_>],
     save_post_hs: bool,
-    save_replay: bool,
+    replay: Option<&mut DeltaTape>,
 ) -> Result<DeltaLayerResult> {
     validate_moe(moe_xs, tasks, shared)?;
     ensure!(
@@ -738,7 +851,7 @@ pub fn moe_and_delta(
                     staged,
                     projections,
                     save_post_hs,
-                    save_replay,
+                    replay,
                 )
             })
         })
@@ -755,7 +868,7 @@ pub fn moe_and_delta(
             state,
             projections,
             save_post_hs,
-            save_replay,
+            replay,
         );
         anyhow::bail!("no Metal device")
     }
