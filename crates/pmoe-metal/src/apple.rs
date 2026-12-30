@@ -112,7 +112,7 @@ unsafe extern "C" {
     fn pm_gpu_init(grids: *const i8, len: usize) -> bool;
     fn pm_gpu_alloc(cap: usize, ptr: *mut *mut u8) -> *mut c_void;
     fn pm_gpu_free(handle: *mut c_void);
-    fn pm_gpu_batch(jobs: *const RawJob, count: usize, time: *mut u64, kernel: u32) -> bool;
+    fn pm_gpu_batch(jobs: *const RawJob, count: usize, time: *mut u64) -> bool;
     fn pm_gpu_moe(
         in_cols: u32,
         hidden_rows: u32,
@@ -317,7 +317,7 @@ pub(super) fn dispatch_sparse(batch: &[SparseQuery<'_>]) -> Result<Vec<Vec<f32>>
     );
     Ok(split_rows(result, 4096))
 }
-pub(super) fn dispatch(jobs: &[Job<'_>], kernel: u32) -> Result<Vec<Vec<f32>>> {
+pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     // A token fans out to eight experts and both gate/up projections.
     // Only reuse identical live slices with the same quantization kind.
     // F32 and BF16 pass raw f32 activations straight to Metal (no CPU quantization).
@@ -370,7 +370,7 @@ pub(super) fn dispatch(jobs: &[Job<'_>], kernel: u32) -> Result<Vec<Vec<f32>>> {
     // SAFETY: descriptors and all borrowed buffers outlive the synchronous
     // call. Each result allocation has exactly rows floats and no aliases.
     ensure!(
-        unsafe { pm_gpu_batch(raw.as_ptr(), raw.len(), &mut ns, kernel) },
+        unsafe { pm_gpu_batch(raw.as_ptr(), raw.len(), &mut ns) },
         "Metal command failed: {}",
         command_error()
     );

@@ -267,63 +267,6 @@ fn projections_on_real_gpu() -> Result<()> {
 }
 
 #[test]
-fn compare_q4_width_kernels() -> Result<()> {
-    activate()?;
-    let mut seed = 711104u32;
-    let mut byte = || {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        (seed >> 24) as u8
-    };
-    let kind = Kind::Q4K;
-    for rows in [2048, 12288, 248320] {
-        let mut weights = Buffer::new(rows * kind.bytes(2048)? + 4)?;
-        fill_quant(&mut weights[4..], kind, &mut byte);
-        let x: Vec<f32> = (0..2048).map(|_| byte() as f32 / 128. - 1.).collect();
-        let jobs = [Job {
-            buffer: &weights,
-            offset: 4,
-            kind,
-            rows,
-            x: &x,
-        }];
-        let expected = batch(&jobs)?;
-        assert!(expected[0].iter().all(|v| v.is_finite()));
-        let mut times: [Vec<_>; 4] = Default::default();
-        let mut gpu: [Vec<_>; 4] = Default::default();
-        for r in 0..13 {
-            for i in 0..4 {
-                let mode = (i + r) % 4;
-                let before = pmoe_metal::Counters::read();
-                let start = std::time::Instant::now();
-                let got = pmoe_metal::batch_variant(&jobs, mode as u32)?;
-                let duration = start.elapsed();
-                let elapsed = pmoe_metal::Counters::read().since(before);
-                if r > 0 {
-                    times[mode].push(duration.as_micros());
-                    gpu[mode].push(elapsed.gpu_ns / 1000);
-                }
-                let changed = expected[0]
-                    .iter()
-                    .zip(&got[0])
-                    .filter(|(a, b)| a.to_bits() != b.to_bits())
-                    .count();
-                assert_eq!(changed, 0, "Q4K rows={rows} mode={mode}");
-            }
-        }
-        for (t, g) in times.iter_mut().zip(&mut gpu) {
-            t.sort_unstable();
-            g.sort_unstable();
-        }
-        eprintln!(
-            "Q4K rows={rows} [current,1,2,4] median_us={:?} gpu_us={:?}",
-            times.map(|t| t[6]),
-            gpu.map(|g| g[6])
-        );
-    }
-    Ok(())
-}
-
-#[test]
 fn fused_moe_and_mixer_match_cpu() -> Result<()> {
     activate()?;
     let mut seed = 918273u32;

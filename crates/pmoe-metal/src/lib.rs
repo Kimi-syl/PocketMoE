@@ -288,13 +288,6 @@ pub fn sparse_attention(batch: &[SparseQuery<'_>]) -> Result<Vec<Vec<f32>>> {
 }
 
 pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
-    batch_variant(jobs, 0)
-}
-
-/// Test width-specialized kernels without changing process-wide dispatch.
-#[doc(hidden)]
-pub fn batch_variant(jobs: &[Job<'_>], kernel: u32) -> Result<Vec<Vec<f32>>> {
-    ensure!(kernel <= 3, "invalid projection variant");
     ensure!(
         active() && !jobs.is_empty() && jobs.len() <= 128,
         "invalid Metal dispatch"
@@ -328,7 +321,7 @@ pub fn batch_variant(jobs: &[Job<'_>], kernel: u32) -> Result<Vec<Vec<f32>>> {
     }
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        measured(|| apple::dispatch(jobs, kernel))
+        measured(|| apple::dispatch(jobs))
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     anyhow::bail!("no Metal device")
