@@ -220,12 +220,13 @@ pub fn softmax(x: &mut [f32]) {
 }
 pub fn top(scores: &[f32], count: usize) -> Vec<usize> {
     let by_score = |&a: &usize, &b: &usize| scores[b].total_cmp(&scores[a]).then(a.cmp(&b));
-    // Draft selection only needs 16 candidates. A vocabulary-sized permutation
-    // costs almost 2 MiB per position and adds random reads to a linear scan.
+    // Draft selection only needs 16 candidates and routing only 8 of 256.
+    // A full permutation allocates per layer, between two GPU commands,
+    // and adds random reads to what is otherwise a linear scan.
     if count == 0 {
         return Vec::new();
     }
-    if count <= 16 && scores.len() >= 4096 {
+    if count <= 16 && scores.len() > count * 4 {
         let mut best: Vec<_> = (0..count).collect();
         best.sort_unstable_by(by_score);
         let mut floor = scores[best[count - 1]];
@@ -309,11 +310,15 @@ mod tests {
         let mut uneven = vec![-0.; 4096];
         uneven[256..512].fill(0.);
         uneven[2999] = f32::INFINITY;
-        for scores in [random, ascending, uneven] {
+        // Router-sized input with heavy ties, plus NaN scores.
+        let mut router: Vec<_> = (0..256).map(|i| ((i * 37) % 23) as f32).collect();
+        router[3] = f32::NAN;
+        router[200] = f32::NAN;
+        for scores in [random, ascending, uneven, router] {
             let mut expected: Vec<_> = (0..scores.len()).collect();
             expected.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
             for count in [0, 1, 8, 15, 16, 17, 512] {
-                assert_eq!(top(&scores, count), expected[..count]);
+                assert_eq!(top(&scores, count), expected[..count.min(scores.len())]);
             }
         }
     }

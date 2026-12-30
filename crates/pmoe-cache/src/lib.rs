@@ -63,26 +63,48 @@ impl Lease {
         Ok((f(guard.buffer()), guard.1))
     }
 }
-type Job = (Key, Arc<Slot>);
+/// The flag records whether the job counts against the prefetch
+/// concurrency cap; a promoted job is demand work from then on.
+type Job = (Key, Arc<Slot>, bool);
 #[derive(Default)]
 struct QueueState {
     demand: VecDeque<Job>,
     prefetch: VecDeque<Job>,
     closed: bool,
+    active_prefetch: usize,
 }
-/// Workers always pop a demand miss before any queued lookahead read. The
-/// state is bounded by the cache capacity: every queued job already owns a slot.
-#[derive(Default)]
+/// Workers always pop a demand miss before any queued lookahead read, and
+/// at most `workers - 1` of them run lookahead reads at once, so a demand
+/// miss never waits for every worker to finish a speculative read first.
+/// The state is bounded by the cache capacity: every queued job already
+/// owns a slot.
 struct WorkQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
+    prefetch_cap: usize,
+}
+impl Default for WorkQueue {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            prefetch_cap: usize::MAX,
+        }
+    }
 }
 impl WorkQueue {
-    fn submit(&self, job: Job, demand: bool) -> Result<()> {
+    fn new(workers: usize) -> Self {
+        Self {
+            prefetch_cap: workers.saturating_sub(1).max(1),
+            ..Self::default()
+        }
+    }
+    fn submit(&self, job: (Key, Arc<Slot>), demand: bool) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             bail!("expert worker stopped");
         }
+        let job = (job.0, job.1, demand);
         if demand {
             state.demand.push_back(job);
         } else {
@@ -91,20 +113,57 @@ impl WorkQueue {
         self.ready.notify_one();
         Ok(())
     }
+    /// A demanded expert whose lookahead read is still queued must not wait
+    /// behind the remaining speculative reads: move it to the demand queue.
+    /// Returns false when the read is already running or already resident.
+    fn promote(&self, key: Key) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(at) = state.prefetch.iter().position(|job| job.0 == key) else {
+            return false;
+        };
+        let mut job = state.prefetch.remove(at).unwrap();
+        job.2 = true;
+        state.demand.push_back(job);
+        self.ready.notify_one();
+        true
+    }
+    fn poll(&self, state: &mut QueueState) -> Option<Job> {
+        if let Some(job) = state.demand.pop_front() {
+            return Some(job);
+        }
+        if state.active_prefetch < self.prefetch_cap
+            && let Some(job) = state.prefetch.pop_front()
+        {
+            state.active_prefetch += 1;
+            return Some(job);
+        }
+        None
+    }
+    #[cfg(test)]
+    fn try_next(&self) -> Option<Job> {
+        self.poll(&mut self.state.lock().unwrap())
+    }
     fn next(&self) -> Option<Job> {
         let mut state = self.state.lock().unwrap();
         loop {
-            if let Some(job) = state.demand.pop_front() {
+            if let Some(job) = self.poll(&mut state) {
                 return Some(job);
             }
-            if let Some(job) = state.prefetch.pop_front() {
-                return Some(job);
-            }
-            if state.closed {
+            // Queued lookahead above the cap still drains after close: a
+            // finishing worker calls done(), which wakes a waiter here.
+            if state.closed && state.prefetch.is_empty() {
                 return None;
             }
             state = self.ready.wait(state).unwrap();
         }
+    }
+    fn done(&self, demand: bool) {
+        if demand {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.active_prefetch = state.active_prefetch.saturating_sub(1);
+        self.ready.notify_one();
     }
     fn close(&self) {
         self.state.lock().unwrap().closed = true;
@@ -212,7 +271,7 @@ impl Ring {
             capacity >= 1,
             "expert budget too small, need {stride} bytes per slot"
         );
-        let queue = Arc::new(WorkQueue::default());
+        let queue = Arc::new(WorkQueue::new(threads));
         let packed = archive.packed;
         let mut workers = Vec::new();
         for n in 0..threads {
@@ -223,7 +282,7 @@ impl Ring {
                 thread::Builder::new()
                     .name(format!("pmoe-io-{n}"))
                     .spawn(move || {
-                        while let Some((Key(layer, id), slot)) = queue.next() {
+                        while let Some((Key(layer, id), slot, demand)) = queue.next() {
                             let mut data = slot.content.lock().unwrap();
                             let start = Instant::now();
                             data.error =
@@ -233,6 +292,8 @@ impl Ring {
                             data.elapsed = start.elapsed();
                             data.ready = true;
                             slot.ready.notify_all();
+                            drop(data);
+                            queue.done(demand);
                         }
                     })?,
             );
@@ -398,7 +459,7 @@ impl Ring {
             let pair = layer - 1;
             let e = self.experts;
             let base = pair * e * e;
-            let prev = std::mem::take(&mut self.pending[pair]);
+            let mut prev = std::mem::take(&mut self.pending[pair]);
             for &cur in &prev {
                 for &next in ids {
                     let cell = &mut self.cooc[base + cur * e + next];
@@ -412,8 +473,13 @@ impl Ring {
                     *cell >>= 1;
                 }
             }
+            // Keep the allocation: this runs once per layer per token,
+            // between two GPU commands.
+            prev.clear();
+            self.pending[pair] = prev;
         }
-        self.pending[layer] = ids.to_vec();
+        self.pending[layer].clear();
+        self.pending[layer].extend_from_slice(ids);
     }
     /// Rank next-layer prefetch candidates. Score combines the aggregated
     /// router probability across the batch (frequency and confidence, not
@@ -426,20 +492,24 @@ impl Ring {
             return Vec::new();
         }
         let mut scores = vec![0f32; self.experts];
+        // One exp per logit: ranking runs on the CPU between the router
+        // readback and the MoE dispatch, while the GPU is idle.
+        let mut exps = vec![0f32; self.experts];
         for row in logits {
             let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             if !peak.is_finite() {
                 continue;
             }
             let mut sum = 0f64;
-            for &v in row.iter().take(self.experts) {
-                sum += (v - peak).exp() as f64;
+            for (exp, &v) in exps.iter_mut().zip(row) {
+                *exp = (v - peak).exp();
+                sum += *exp as f64;
             }
             if sum <= 0.0 {
                 continue;
             }
-            for (score, &v) in scores.iter_mut().zip(row) {
-                *score += ((v - peak).exp() as f64 / sum) as f32;
+            for (score, exp) in scores.iter_mut().zip(&exps[..row.len().min(self.experts)]) {
+                *score += (*exp as f64 / sum) as f32;
             }
         }
         // Normalise by batch size so the co-occurrence weight is comparable
@@ -457,18 +527,32 @@ impl Ring {
             // the current experts, weighted above a typical top router
             // probability only when the pattern is well established.
             const BETA: f32 = 0.35;
-            for (next, score) in scores.iter_mut().enumerate() {
-                let mut bonus = 0f32;
-                for &cur in prev {
-                    let count = self.cooc[base + cur * e + next] as f32;
-                    bonus += count / (count + 8.0);
+            // Current-expert outer: each co-occurrence row is read
+            // sequentially instead of striding by the expert count. The
+            // per-candidate addition order is unchanged.
+            let mut bonus = vec![0f32; e];
+            for &cur in prev {
+                for (acc, &count) in bonus
+                    .iter_mut()
+                    .zip(&self.cooc[base + cur * e..base + (cur + 1) * e])
+                {
+                    let count = count as f32;
+                    *acc += count / (count + 8.0);
                 }
-                *score += BETA * bonus / prev.len() as f32;
+            }
+            for (score, acc) in scores.iter_mut().zip(bonus) {
+                *score += BETA * acc / prev.len() as f32;
             }
         }
+        // Only the issued prefix matters. The comparator is a total order,
+        // so partitioning then sorting the prefix matches a full sort.
         let mut ranked: Vec<usize> = (0..self.experts).collect();
-        ranked.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-        ranked.truncate(limit);
+        let by_score = |&a: &usize, &b: &usize| scores[b].total_cmp(&scores[a]).then(a.cmp(&b));
+        if limit < self.experts {
+            ranked.select_nth_unstable_by(limit, by_score);
+            ranked.truncate(limit);
+        }
+        ranked.sort_unstable_by(by_score);
         ranked
     }
     fn eviction_score(&self, key: Key, e: &Entry, quota: usize) -> u64 {
@@ -562,14 +646,19 @@ impl Ring {
             // Only count a timely prediction if the slot survived until use.
             // A stale prediction still counts as an ordinary resident hit.
             let predicted = e.predicted && self.lookahead[key.0].demand(key.1);
+            let promote = e.predicted;
             e.referenced = self.tick;
             e.predicted = false;
             e.uses = e.uses.saturating_add(1);
-            return Ok(Some(Lease {
+            let lease = Lease {
                 slot: e.slot.clone(),
                 hit: true,
                 predicted,
-            }));
+            };
+            if promote && let Some(queue) = &self.queue {
+                queue.promote(key);
+            }
+            return Ok(Some(lease));
         }
         let size = p.iter().map(Tensor::plane_size).sum();
         let slot = if self.resident >= self.capacity {
@@ -660,6 +749,53 @@ mod tests {
         queue.close();
         assert!(queue.next().is_none());
         assert!(queue.submit((Key(2, 0), slot), true).is_err());
+    }
+    #[test]
+    fn demanded_prefetch_is_promoted_ahead_of_queued_lookahead() {
+        let queue = WorkQueue::default();
+        let slot = make_slot();
+        for id in 0..6 {
+            queue.submit((Key(1, id), slot.clone()), false).unwrap();
+        }
+        // Expert 4 was prefetched for this layer but its read has not
+        // started; demanding it must not wait behind experts 0..4.
+        assert!(queue.promote(Key(1, 4)));
+        assert!(!queue.promote(Key(1, 4)));
+        assert!(!queue.promote(Key(2, 0)));
+        let first = queue.next().unwrap();
+        assert_eq!(first.0, Key(1, 4));
+        assert!(first.2, "promoted job counts as demand, not lookahead");
+        let rest: Vec<_> = (0..5).map(|_| queue.next().unwrap().0).collect();
+        assert_eq!(
+            rest,
+            [Key(1, 0), Key(1, 1), Key(1, 2), Key(1, 3), Key(1, 5)]
+        );
+    }
+    #[test]
+    fn lookahead_leaves_a_worker_for_demand() {
+        let slot = make_slot();
+        let queue = WorkQueue::new(4);
+        for id in 0..6 {
+            queue.submit((Key(1, id), slot.clone()), false).unwrap();
+        }
+        // Three workers may run lookahead; the fourth stays available.
+        for id in 0..3 {
+            assert_eq!(queue.try_next().unwrap().0, Key(1, id));
+        }
+        assert!(queue.try_next().is_none());
+        queue.submit((Key(2, 0), slot.clone()), true).unwrap();
+        assert_eq!(queue.try_next().unwrap().0, Key(2, 0));
+        assert!(queue.try_next().is_none());
+        queue.done(false);
+        assert_eq!(queue.try_next().unwrap().0, Key(1, 3));
+        // A single worker still makes lookahead progress when idle.
+        let queue = WorkQueue::new(1);
+        queue.submit((Key(1, 0), slot.clone()), false).unwrap();
+        queue.submit((Key(1, 1), slot), false).unwrap();
+        assert_eq!(queue.try_next().unwrap().0, Key(1, 0));
+        assert!(queue.try_next().is_none());
+        queue.done(false);
+        assert_eq!(queue.try_next().unwrap().0, Key(1, 1));
     }
     #[test]
     fn lookahead_limits_waste_and_recovers() {
