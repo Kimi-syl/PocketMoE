@@ -103,12 +103,12 @@ impl Session {
         self.invalid = false;
         Ok(())
     }
-    fn step_batch(&mut self, ids: &[u32], logits: bool) -> Result<()> {
+    fn step_batch(&mut self, ids: &[u32], logits: bool, keep_draft: bool) -> Result<()> {
         if ids.len() == 1 {
             return self.step(ids[0], logits);
         }
         self.invalid = true;
-        if let Some(d) = &mut self.draft {
+        if keep_draft && let Some(d) = &mut self.draft {
             d.target_batch(&mut self.model, &mut self.seq, ids, logits)?;
         } else {
             let hs = self
@@ -207,6 +207,7 @@ impl Session {
         }
         let prefix = self.seq.pos();
         let rest = &fitted[prefix..];
+        let draft_start = rest.len().saturating_sub(super::dflash::SWA);
         for (idx, chunk) in rest.chunks(8).enumerate() {
             if stop() {
                 if self.checkpoint.is_some() {
@@ -215,7 +216,10 @@ impl Session {
                 break;
             }
             let is_last = (idx + 1) * 8 >= rest.len();
-            self.step_batch(chunk, is_last)?;
+            // Draft KV for a prefix older than the 2048-token sliding
+            // window would be evicted before the first proposal.
+            let keep_draft = idx * 8 + chunk.len() > draft_start;
+            self.step_batch(chunk, is_last, keep_draft)?;
         }
         Ok(Turn {
             prefix,

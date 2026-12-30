@@ -7,7 +7,54 @@ use rayon::prelude::*;
 use std::{collections::VecDeque, path::Path};
 
 pub(super) const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
-const SWA: usize = 2048;
+pub(super) const SWA: usize = 2048;
+
+/// Longest recent suffix ending at the already confirmed anchor. Never read
+/// outside committed history or predict past a message boundary. Like neural
+/// drafts these tokens must all pass target verification before emission.
+fn prompt_continuation(history: &[u32], anchor: u32, budget: usize, eos: u32) -> &[u32] {
+    const MIN_CONTEXT: usize = 5; // including the anchor
+    const MAX_CONTEXT: usize = 32;
+    if history.len() < MIN_CONTEXT + 1 || anchor == eos || budget == 0 {
+        return &[];
+    }
+    let mut best = &[][..];
+    let mut longest = MIN_CONTEXT - 1;
+    // Bound the work even on highly repetitive input. Ties prefer recency.
+    for (at, _) in history[..history.len() - 1]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|&(_, &id)| id == anchor)
+        .take(64)
+    {
+        if at + 1 <= longest {
+            break;
+        }
+        let past = &history[..at];
+        let matched = 1 + past
+            .iter()
+            .rev()
+            .zip(history.iter().rev())
+            .take(MAX_CONTEXT - 1)
+            .take_while(|(a, b)| a == b && **a != eos)
+            .count();
+        if matched <= longest {
+            continue;
+        }
+        let after = &history[at + 1..history.len().min(at + 1 + budget.min(6))];
+        let end = after.iter().position(|&x| x == eos).unwrap_or(after.len());
+        if end == 0 {
+            continue;
+        }
+        longest = matched;
+        best = &after[..end];
+        if longest == MAX_CONTEXT {
+            break;
+        }
+    }
+    best
+}
 #[derive(Debug)]
 pub struct DraftPolicy {
     limit: Option<usize>,
@@ -18,6 +65,10 @@ pub struct DraftPolicy {
     pub proposed: usize,
     pub accepted: usize,
     pub rounds: usize,
+    pub lookup_rounds: usize,
+    pub lookup_proposed: usize,
+    pub lookup_accepted: usize,
+    lookup_pause: usize,
 }
 impl Default for DraftPolicy {
     fn default() -> Self {
@@ -30,6 +81,10 @@ impl Default for DraftPolicy {
             proposed: 0,
             accepted: 0,
             rounds: 0,
+            lookup_rounds: 0,
+            lookup_proposed: 0,
+            lookup_accepted: 0,
+            lookup_pause: 0,
         }
     }
 }
@@ -275,6 +330,9 @@ pub struct Draft {
     mask: u32,
     pos: usize,
     trace: BatchTrace,
+    // Hold only target features (40 KiB/token) while neural speculation is
+    // cooling down. Encode up to eight at once before the next neural draft.
+    pending: Vec<Vec<f32>>,
     pub policy: DraftPolicy,
 }
 fn lookup(t: &Matrix, id: u32) -> Result<Vec<f32>> {
@@ -326,15 +384,44 @@ impl Draft {
             next: Matrix::load(&a, "selector_successor.weight", 256, 248320)?,
             pos: 0,
             trace: BatchTrace::default(),
+            pending: Vec::with_capacity(8),
             policy: DraftPolicy::default(),
         })
     }
     pub fn reset(&mut self, pos: usize) {
         self.policy.timing = DecodeTiming::default();
+        self.policy.lookup_pause = 0;
+        self.pending.clear();
         self.pos = pos;
         for b in &mut self.blocks {
             b.context.clear();
         }
+    }
+    fn sync(&mut self, pos: usize) {
+        if self.pos + self.pending.len() != pos {
+            self.reset(pos);
+        }
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut batch = std::mem::take(&mut self.pending);
+        let res = self.push_features(&batch);
+        if res.is_ok() {
+            batch.clear();
+        }
+        self.pending = batch;
+        res
+    }
+    fn queue(&mut self, features: impl IntoIterator<Item = Vec<f32>>) -> Result<()> {
+        for feature in features {
+            self.pending.push(feature);
+            if self.pending.len() == 8 {
+                self.flush()?;
+            }
+        }
+        Ok(())
     }
     pub fn target_step(
         &mut self,
@@ -343,9 +430,8 @@ impl Draft {
         id: u32,
         logits: bool,
     ) -> Result<Vec<f32>> {
-        if seq.pos() != self.pos {
-            self.reset(seq.pos());
-        }
+        self.sync(seq.pos());
+        self.flush()?;
         let mut features = Vec::with_capacity(10240);
         let y = m.step_inner(seq, id, logits, super::Capture::Draft, |_, h| {
             for j in 0..2048 {
@@ -355,8 +441,9 @@ impl Draft {
         self.push_features(&[features])?;
         Ok(y)
     }
-    pub fn propose(&self, m: &Model, anchor: u32, n: usize) -> Result<Vec<u32>> {
+    pub fn propose(&mut self, m: &Model, anchor: u32, n: usize) -> Result<Vec<u32>> {
         ensure!((1..=6).contains(&n), "invalid draft length");
+        self.flush()?;
 
         let embedding = |id: u32| -> Result<Vec<f32>> {
             let k = "token_embd.weight";
@@ -404,9 +491,8 @@ impl Draft {
         if ids.len() == 1 {
             return self.target_step(m, seq, ids[0], logits);
         }
-        if seq.pos() != self.pos {
-            self.reset(seq.pos());
-        }
+        self.sync(seq.pos());
+        self.flush()?;
         let mut features: Vec<Vec<f32>> =
             (0..ids.len()).map(|_| Vec::with_capacity(10240)).collect();
         let (hs, _) = m.trace_batch_inner(
@@ -486,19 +572,30 @@ impl Draft {
         eos: u32,
     ) -> Result<(Vec<u32>, u32)> {
         ensure!(limit > 0 && seq.pos() < seq.capacity(), "no room to verify");
-        if seq.pos() != self.pos {
-            self.reset(seq.pos());
-        }
+        self.sync(seq.pos());
         let started = std::time::Instant::now();
         let adaptive = self.policy.limit.is_none();
-        let n = self
-            .policy
-            .length()
-            .min(limit - 1)
-            .min(seq.capacity() - seq.pos() - 1);
-        if n == 0 || (adaptive && self.policy.timing.direct()) {
-            let logits = self.target_step(m, seq, anchor, true)?;
-            let next = greedy(&logits)?;
+        let room = (limit - 1).min(seq.capacity() - seq.pos() - 1);
+        let n = self.policy.length().min(room);
+        let copied = if adaptive && self.policy.lookup_pause == 0 {
+            // Keep the first probe within a single four-position LM head pass.
+            prompt_continuation(seq.tokens(), anchor, room.min(n.max(3)), eos)
+        } else {
+            &[]
+        };
+        let from_history = !copied.is_empty();
+        if n == 0 || (adaptive && !from_history && self.policy.timing.direct()) {
+            let mut feature = Vec::with_capacity(10240);
+            m.step_inner(seq, anchor, true, super::Capture::Draft, |_, h| {
+                for j in 0..2048 {
+                    feature.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
+                }
+            })?;
+            self.queue([feature])?;
+            let next = seq
+                .next_greedy
+                .ok_or_else(|| anyhow::anyhow!("missing target prediction"))?;
+            self.policy.lookup_pause = self.policy.lookup_pause.saturating_sub(1);
             if adaptive {
                 self.policy
                     .timing
@@ -506,7 +603,11 @@ impl Draft {
             }
             return Ok((vec![anchor], next));
         }
-        let guesses = self.propose(m, anchor, n)?;
+        let guesses = if from_history {
+            copied.to_vec()
+        } else {
+            self.propose(m, anchor, n)?
+        };
         let mut ids = Vec::with_capacity(1 + guesses.len());
         ids.push(anchor);
         ids.extend_from_slice(&guesses);
@@ -551,6 +652,23 @@ impl Draft {
             m.rollback_batch(seq, base_pos, accepted_count, b, &mut self.trace);
         }
         seq.next_greedy = Some(next);
+        if from_history {
+            self.queue(features.into_iter().take(accepted_count))?;
+            let accepted = accepted_count - 1;
+            let p = &mut self.policy;
+            p.rounds += 1;
+            p.proposed += guesses.len();
+            p.accepted += accepted;
+            p.lookup_rounds += 1;
+            p.lookup_proposed += guesses.len();
+            p.lookup_accepted += accepted;
+            // A mismatching suffix should not penalize the neural predictor.
+            if accepted == 0 {
+                p.lookup_pause = 8;
+            }
+            return Ok((verified, next));
+        }
+        self.policy.lookup_pause = self.policy.lookup_pause.saturating_sub(accepted_count);
         self.push_features(&features[..accepted_count])?;
         let hits: usize = m.metrics.iter().map(|l| l.cache_hits).sum();
         let reqs: usize = m.metrics.iter().map(|l| l.requests as usize).sum();
@@ -568,6 +686,28 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lookup_only_proposes_committed_tokens_within_one_message() {
+        let h = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1, 2, 3, 4];
+        assert_eq!(prompt_continuation(&h, 5, 6, 99), &[6, 7, 8, 9, 10, 11]);
+        assert_eq!(prompt_continuation(&h, 5, 1, 99), &[6]);
+        assert_eq!(prompt_continuation(&h, 5, 5, 8), &[6, 7]);
+        for stop in [3, 5, 6] {
+            assert!(prompt_continuation(&h, 5, 4, stop).is_empty());
+        }
+        assert!(prompt_continuation(&h, 5, 0, 99).is_empty());
+        assert!(prompt_continuation(&h, 7, 6, 99).is_empty());
+        assert!(prompt_continuation(&h[..5], 5, 6, 99).is_empty());
+        assert!(prompt_continuation(&[2, 3, 4, 5, 6, 2, 3, 4], 5, 1, 99).is_empty());
+    }
+    #[test]
+    fn lookup_prefers_longer_context_then_recency() {
+        let h = [9, 1, 2, 3, 4, 5, 7, 8, 1, 2, 3, 4, 5, 6, 9, 1, 2, 3, 4];
+        assert_eq!(prompt_continuation(&h, 5, 1, 99), &[7]);
+        let h = [9, 1, 2, 3, 4, 5, 7, 9, 1, 2, 3, 4, 5, 6, 9, 1, 2, 3, 4];
+        assert_eq!(prompt_continuation(&h, 5, 1, 99), &[6]);
+        assert_eq!(prompt_continuation(&[1; 98304], 1, 6, 99), &[1]);
+    }
     #[test]
     fn timing_cools_down_and_rechecks() {
         let mut t = DecodeTiming::default();

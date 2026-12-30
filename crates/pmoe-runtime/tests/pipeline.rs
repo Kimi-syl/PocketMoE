@@ -30,6 +30,7 @@ fn compare_pipelines() -> Result<()> {
     let mut commands = [0u64; 2];
     let mut reference = vec![];
     let mut compact_prompt = None;
+    let mut chained_reference: Option<Vec<u32>> = None;
     let start_gpu = GpuCounters::read();
     for (index, (chain, draft)) in [
         (false, false),
@@ -72,7 +73,30 @@ fn compare_pipelines() -> Result<()> {
             timings[usize::from(chain)].push(tps);
             commands[usize::from(chain)] += gpu.commands;
         }
+        if chain {
+            if let Some(direct) = &chained_reference {
+                let first_diff = turn.output.iter().zip(direct).position(|(a, b)| a != b);
+                println!(
+                    "pipeline chained direct reference draft={draft} exact={} first_diff={first_diff:?}",
+                    direct == &turn.output
+                );
+                if !metal {
+                    ensure!(direct == &turn.output, "CPU chained generation drift");
+                }
+            } else {
+                chained_reference = Some(turn.output.clone());
+            }
+        }
         let layers = &s.model.totals;
+        let req: u64 = layers.iter().map(|l| l.requests).sum();
+        let hits: usize = layers.iter().map(|l| l.cache_hits).sum();
+        let prefetched: usize = layers.iter().map(|l| l.prefetched).sum();
+        let useful: usize = layers.iter().map(|l| l.prefetch_hits).sum();
+        println!("pipeline cache index={index} hits={hits}/{req} on_time={useful}/{prefetched}");
+        ensure!(
+            useful <= prefetched && hits as u64 <= req,
+            "invalid cache counters"
+        );
         let pieces: Vec<_> = turn
             .output
             .iter()
@@ -140,6 +164,9 @@ fn compare_pipelines() -> Result<()> {
         minimum > 0.99 && same == reference.len(),
         "chained logits drift"
     );
+    drop(split);
+    drop(fused);
+    repeated_json(&mut s, metal)?;
     if metal {
         ensure!(
             commands[1] > 0 && commands[1] < commands[0],
@@ -150,6 +177,75 @@ fn compare_pipelines() -> Result<()> {
             "unexpected fallback: {}",
             pmoe_runtime::last_gpu_error()
         );
+    }
+    Ok(())
+}
+
+/// Ask for an exact copy and start timing partway into the response. This
+/// exercises agent-shaped suffix lookup separately from the prose workload.
+fn repeated_json(s: &mut Session, metal: bool) -> Result<()> {
+    let object =
+        r#"{"name":"weather","arguments":{"city":"Hong Kong","units":"celsius","days":3}}"#;
+    let prompt = format!(
+        "<|im_start|>user\nCopy this JSON exactly.\n{object}<|im_end|>\n<|im_start|>assistant\n<think></think>\n{object}"
+    );
+    let mut ids = s.tokenizer.encode(&prompt, true)?;
+    ids.truncate(ids.len() - 12);
+    let draft = s.draft.take().unwrap();
+    let mut reference = Vec::new();
+    let prior = (
+        draft.policy.lookup_rounds,
+        draft.policy.lookup_accepted,
+        draft.policy.lookup_proposed,
+    );
+    for candidate in [None, Some(draft)] {
+        s.draft = candidate;
+        s.reset();
+        s.model.chained = true;
+        let mut turn = s.prefill(&ids, 12)?;
+        let before = GpuCounters::read();
+        s.generate(&mut turn, 12, |_, _| true)?;
+        let n = turn.output.len();
+        let gpu = GpuCounters::read().since(before);
+        let pieces: Vec<_> = turn
+            .output
+            .iter()
+            .map(|&t| s.tokenizer.piece(t))
+            .collect::<Result<_>>()?;
+        let text = String::from_utf8_lossy(&pieces.concat()).into_owned();
+        if s.draft.is_none() {
+            reference = turn.output.clone();
+        }
+        let counts = s.draft.as_ref().map(|d| {
+            (
+                d.policy.lookup_rounds - prior.0,
+                d.policy.lookup_accepted - prior.1,
+                d.policy.lookup_proposed - prior.2,
+            )
+        });
+        println!(
+            "pipeline copy adaptive={} n={n} tok/s={:.3} commands={} lookup_rounds_accepted_proposed={counts:?} exact={} text={text:?}",
+            s.draft.is_some(),
+            n as f64 * 1e6 / turn.decode_us as f64,
+            gpu.commands,
+            turn.output == reference
+        );
+        ensure!(n > 0, "empty copy output");
+        if let Some((rounds, accepted, proposed)) = counts {
+            ensure!(accepted <= proposed && proposed <= 12);
+            if !metal {
+                ensure!(
+                    rounds > 0 && accepted > 0,
+                    "history lookup was not exercised"
+                );
+            }
+        }
+        if !metal {
+            ensure!(
+                turn.output == reference,
+                "prompt continuation disagrees with direct decoding"
+            );
+        }
     }
     Ok(())
 }

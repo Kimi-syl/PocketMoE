@@ -54,6 +54,7 @@ if [[ "${PIPELINE:-false}" == true ]]; then
     export PMOE_PACKED="$root/first.pmoe" PMOE_PLE="$root/second.ple1"
     unset PMOE_CHECK_ORACLE PMOE_COMPARE_CPU
     cargo test --locked --release -p pmoe-runtime --features metal --test pipeline -- --ignored --nocapture
+    cargo test --locked --release -p pmoe-runtime --features metal --lib synthetic_deep_qsa -- --ignored --nocapture
     exit 0
 fi
 cargo test --locked --release -p pmoe-runtime --features metal --test throughput -- --ignored --nocapture

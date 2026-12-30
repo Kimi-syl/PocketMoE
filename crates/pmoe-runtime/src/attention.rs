@@ -49,10 +49,16 @@ mod tests {
         // Restore the synthetic pool after the boundary check.
         let row = &data[(2051 * 197) % 128000..];
         seq.store_pool_at(0, 2051, &row[1152..1280])?;
+        let mut select_samples = Vec::new();
         let mut samples = Vec::new();
         let mut fingerprint = 0u64;
         for i in 0..16 {
             let x = &data[i * 256..];
+            let query = qsa.iq.mv(&x[..2048]);
+            let start = std::time::Instant::now();
+            let ids = qsa.select_at(Some(query), &mut seq, 0, pos)?;
+            select_samples.push(start.elapsed().as_micros());
+            assert_eq!(ids.len(), 2048);
             let start = std::time::Instant::now();
             let y = qsa.attend_one(
                 Some(qsa.iq.mv(&x[..2048])),
@@ -70,11 +76,13 @@ mod tests {
                 fingerprint = fingerprint.rotate_left(9) ^ v.to_bits() as u64;
             }
         }
+        select_samples.sort_unstable();
         samples.sort_unstable();
         println!(
-            "synthetic QSA one layer depth={} median_us={} fingerprint={fingerprint:x}",
+            "synthetic QSA one layer depth={} median_us={} fingerprint={fingerprint:x} select_us={}",
             pos + 1,
-            samples[8]
+            samples[8],
+            select_samples[8]
         );
         Ok(())
     }
