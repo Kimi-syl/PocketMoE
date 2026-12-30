@@ -264,6 +264,9 @@ impl Sequence {
             .unwrap();
         x
     }
+    pub fn kv_row(&self, layer: usize, t: usize) -> &[u8] {
+        &self.row(layer, t)[..4 * HEAD]
+    }
     pub fn kv(&self, layer: usize, t: usize, head: usize, value: bool) -> &[u8] {
         assert!(head < 2);
         let start = HEAD * (head + 2 * usize::from(value));

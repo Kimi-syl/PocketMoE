@@ -1459,3 +1459,98 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sparse_q4_matches_ordered_cpu_attention() -> Result<()> {
+    use pmoe_metal::{SparseQuery, sparse_attention};
+    activate()?;
+    let mut seed = 93627u32;
+    let mut rand = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 8388608. - 1.
+    };
+    let mut kv = vec![[0u8; 576]; 2051];
+    for (i, row) in kv.iter_mut().enumerate() {
+        let scale = if i % 17 == 3 { 6. } else { 1. };
+        let floats: Vec<_> = (0..1024).map(|_| scale * rand()).collect();
+        pmoe_quant::encode_q4(&floats, row)?;
+    }
+    let q: Vec<Vec<f32>> = (0..64)
+        .map(|h| (0..256).map(|_| rand() * (h % 4) as f32).collect())
+        .collect();
+    let make = |t: usize, n: usize| SparseQuery {
+        heads: std::array::from_fn(|h| q[t * 16 + h].as_slice()),
+        rows: (0..n)
+            .map(|i| kv[(i * 131 + t * 101) % kv.len()].as_slice())
+            .collect(),
+    };
+    for lengths in [
+        &[1, 31, 32, 33][..],
+        &[63, 64, 65][..],
+        &[511, 512][..],
+        &[1024][..],
+        &[2048][..],
+        &[2051, 2049, 1023, 3][..],
+    ] {
+        let batch: Vec<_> = lengths
+            .iter()
+            .enumerate()
+            .map(|(t, &n)| make(t, n))
+            .collect();
+        let mut us = Vec::new();
+        let mut result = Vec::new();
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            result = sparse_attention(&batch)?;
+            us.push(start.elapsed().as_micros());
+        }
+        us.sort_unstable();
+        let mut max_error = 0f32;
+        for (b, actual) in batch.iter().zip(&result) {
+            for (h, head) in b.heads.iter().enumerate() {
+                let input = Input::new(Kind::Q4_0, head);
+                let mut peak = f32::NEG_INFINITY;
+                let mut mass = 0.;
+                let mut expected = [0f32; 256];
+                let mut v = [0f32; 256];
+                for row in &b.rows {
+                    let off = 144 * (h / 8);
+                    let score = input.dot(&row[off..off + 144]) / 16.;
+                    if score > peak {
+                        let factor = (peak - score).exp();
+                        for x in &mut expected {
+                            *x *= factor;
+                        }
+                        mass *= factor;
+                        peak = score;
+                    }
+                    let prob = (score - peak).exp();
+                    mass += prob;
+                    Kind::Q4_0.decode(&row[288 + off..432 + off], &mut v)?;
+                    for (x, y) in expected.iter_mut().zip(v) {
+                        *x += prob * y;
+                    }
+                }
+                for (x, &a) in expected.iter_mut().zip(&actual[h * 256..h * 256 + 256]) {
+                    *x *= mass.recip();
+                    max_error = max_error.max((*x - a).abs());
+                    assert!(
+                        a.is_finite() && (a - *x).abs() <= 0.00003f32 * x.abs().max(1.),
+                        "sparse {lengths:?} h={h} got={a} expected={x}"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "sparse Q4 visible={lengths:?} median_us={} max_abs_error={max_error:.8}",
+            us[3]
+        );
+    }
+    for n in [0, 2052] {
+        assert!(sparse_attention(&[make(0, n)]).is_err());
+    }
+    let mut bad = make(0, 4);
+    bad.rows[1] = &kv[0][..575];
+    assert!(sparse_attention(&[bad]).is_err());
+    Ok(())
+}

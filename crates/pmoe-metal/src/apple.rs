@@ -99,6 +99,15 @@ struct RawDeltaSpec {
     ffn_mix: RawMixerSpec,
 }
 unsafe extern "C" {
+    fn pm_gpu_sparse(
+        rows: *const *const u8,
+        counts: *const u32,
+        q: *const i8,
+        d: *const f32,
+        tokens: usize,
+        result: *mut f32,
+        ns: *mut u64,
+    ) -> bool;
     fn pm_gpu_error() -> *const std::ffi::c_char;
     fn pm_gpu_init(grids: *const i8, len: usize) -> bool;
     fn pm_gpu_alloc(cap: usize, ptr: *mut *mut u8) -> *mut c_void;
@@ -266,6 +275,47 @@ fn float_handle(buf: &FloatBuffer) -> Result<*mut c_void> {
         anyhow::bail!("float buffer created before Metal activation")
     };
     Ok(shared.handle.as_ptr())
+}
+pub(super) fn dispatch_sparse(batch: &[SparseQuery<'_>]) -> Result<Vec<Vec<f32>>> {
+    let mut q = Vec::with_capacity(batch.len() * 4096);
+    let mut d = Vec::with_capacity(batch.len() * 128);
+    let mut counts = [0u32; 4];
+    let mut rows = Vec::with_capacity(batch.iter().map(|b| b.rows.len()).sum());
+    for (i, b) in batch.iter().enumerate() {
+        for head in b.heads {
+            let input = Input::new(Kind::Q4_0, head);
+            let (values, scales) = input.quantized();
+            q.extend_from_slice(values);
+            d.extend_from_slice(scales);
+        }
+        counts[i] = b.rows.len().try_into()?;
+        rows.extend(b.rows.iter().map(|r| r.as_ptr()));
+    }
+    let mut result = vec![0.; 4096 * batch.len()];
+    let mut ns = 0;
+    // SAFETY: sparse_attention checked the widths and row counts. The
+    // synchronous command consumes all rows before returning to the caller.
+    ensure!(
+        unsafe {
+            pm_gpu_sparse(
+                rows.as_ptr(),
+                counts.as_ptr(),
+                q.as_ptr(),
+                d.as_ptr(),
+                batch.len(),
+                result.as_mut_ptr(),
+                &mut ns,
+            )
+        },
+        "Metal sparse attention failed: {}",
+        command_error()
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    ensure!(
+        result.iter().all(|x| x.is_finite()),
+        "non-finite sparse attention output"
+    );
+    Ok(split_rows(result, 4096))
 }
 pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     // A token fans out to eight experts and both gate/up projections.

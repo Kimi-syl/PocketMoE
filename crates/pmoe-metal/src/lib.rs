@@ -261,6 +261,32 @@ pub fn supported(k: Kind) -> bool {
             | Kind::IQ2S
     )
 }
+/// One token's 16 normalized query heads and ordered visible KV rows.
+/// A row contains two Q4_0 key heads followed by two Q4_0 value heads.
+pub struct SparseQuery<'a> {
+    pub heads: [&'a [f32]; 16],
+    pub rows: Vec<&'a [u8]>,
+}
+pub fn sparse_attention(batch: &[SparseQuery<'_>]) -> Result<Vec<Vec<f32>>> {
+    ensure!(
+        (1..=4).contains(&batch.len()),
+        "sparse batch must have 1..=4 tokens"
+    );
+    for item in batch {
+        ensure!(
+            item.heads.iter().all(|h| h.len() == 256)
+                && (1..=2051).contains(&item.rows.len())
+                && item.rows.iter().all(|r| r.len() == 576),
+            "invalid sparse query or visible rows"
+        );
+    }
+    ensure!(can_dispatch(), "Metal unavailable for sparse attention");
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    return measured(|| apple::dispatch_sparse(batch));
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    anyhow::bail!("no Metal device")
+}
+
 pub fn batch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     ensure!(
         active() && !jobs.is_empty() && jobs.len() <= 128,

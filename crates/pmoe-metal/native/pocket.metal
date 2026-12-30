@@ -1490,3 +1490,117 @@ kernel void pmoe_mixer_combine_quant(
         if (lane == 0) d256[group] = quant_div(1.0f, inv);
     }
 }
+
+// Visible Q4_0 cache rows: K[2][144] followed by V[2][144]. Each token
+// owns a different list of causal positions, rounded up to 64 for dispatch.
+struct SparseParams {
+    uint visible[4];
+    uint span;
+    uint parts;
+};
+
+// Eight lanes cover a key, one per quant block. Do the eight FP32 additions
+// in the same order as the CPU, after each integer dot product is complete.
+kernel void pmoe_sparse_scores(
+    device const uchar *kv [[buffer(0)]],
+    device const char *queries [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *scores [[buffer(3)]],
+    constant SparseParams &p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint item = tid / 8, block = tid & 7u;
+    uint head = item / p.span, pos = item % p.span, token = head / 16;
+    bool valid = pos < p.visible[token];
+    float v = 0;
+    if (valid) {
+        uint key = (token * p.span + pos) * 576 + ((head / 8) & 1u) * 144;
+        device const uchar *b = kv + key + block * 18;
+        device const char4 *x = (device const char4 *)(queries + head * 256 + block * 32);
+        short4 z = 0;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            uchar4 q = uchar4(*(device const packed_uchar4 *)(b + 2 + 4 * i));
+            short4 lo = short4(q & uchar4(15)) - short4(8);
+            short4 hi = short4(q >> 4) - short4(8);
+            z += lo * short4(x[i]) + hi * short4(x[i + 4]);
+        }
+        int dotval = int(z.x) + int(z.y) + int(z.z) + int(z.w);
+        v = (float(dotval) * scale16(b)) * scales[head * 8 + block];
+    }
+    float total = 0;
+    #pragma unroll
+    for (ushort b = 0; b < 8; ++b) {
+        total += simd_shuffle(v, ushort((lane & 24u) + b));
+    }
+    if (block == 0) scores[item] = valid ? total * 0.0625f : -INFINITY;
+}
+
+// Each SIMD group computes an independent 64-key softmax partition for
+// one query head. Retain a maximum and mass for a stable final reduction.
+kernel void pmoe_sparse_values(
+    device const uchar *kv [[buffer(0)]],
+    device const float *scores [[buffer(1)]],
+    device float *partials [[buffer(2)]],
+    constant SparseParams &p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint sg = tid / 32, head = sg / p.parts, token = head / 16;
+    uint first = (sg % p.parts) * 64;
+    if (first >= p.visible[token]) return;
+    uint n = min(64u, p.visible[token] - first);
+    uint start = head * p.span + first;
+    float a = scores[start + lane], b = scores[start + lane + 32];
+    float peak = simd_max(max(a, b));
+    float wa = precise::exp(a - peak), wb = precise::exp(b - peak);
+    float mass = simd_sum(wa + wb);
+    uint block = lane / 4, column = (lane & 3u) * 4;
+    device const uchar *base = kv + (token * p.span + first) * 576
+        + 288 + ((head / 8) & 1u) * 144 + block * 18;
+    float4 low = 0, high = 0;
+    for (uint j = 0; j < n; ++j) {
+        float prob = simd_shuffle(j < 32 ? wa : wb, ushort(j & 31u));
+        device const uchar *v = base + j * 576;
+        uchar4 raw = uchar4(*(device const packed_uchar4 *)(v + 2 + column));
+        float d = scale16(v);
+        low  += prob * (d * (float4(raw & uchar4(15)) - 8.0f));
+        high += prob * (d * (float4(raw >> 4) - 8.0f));
+    }
+    device float *dst = partials + sg * 260;
+    device float4 *vec = (device float4 *)(dst + block * 32 + column);
+    vec[0] = low;
+    vec[4] = high;
+    if (lane == 0) {
+        dst[256] = peak;
+        dst[257] = mass;
+    }
+}
+
+kernel void pmoe_sparse_merge(
+    device const float *partials [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant SparseParams &p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint head = tid / 32, n = (p.visible[head / 16] + 63) / 64;
+    device const float *base = partials + head * p.parts * 260;
+    float peak = lane < n ? base[lane * 260 + 256] : -INFINITY;
+    if (n > 32 && lane == 0) peak = max(peak, base[32 * 260 + 256]);
+    peak = simd_max(peak);
+    float mass = 0;
+    float4 low = 0, high = 0;
+    for (uint j = 0; j < n; ++j) {
+        device const float *part = base + j * 260;
+        float factor = precise::exp(part[256] - peak);
+        mass += part[257] * factor;
+        device const float4 *src = (device const float4 *)part;
+        low  += src[lane] * factor;
+        high += src[32 + lane] * factor;
+    }
+    device float4 *dst = (device float4 *)(out + head * 256);
+    dst[lane] = low / mass;
+    dst[32 + lane] = high / mass;
+}

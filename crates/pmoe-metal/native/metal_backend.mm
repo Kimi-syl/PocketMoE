@@ -92,6 +92,7 @@ id<MTLComputePipelineState> psoIQ2XXS_1, psoIQ2XXS_n;
 id<MTLComputePipelineState> psoIQ2XS_1, psoIQ2XS_n;
 id<MTLComputePipelineState> psoIQ2S_1, psoIQ2S_n;
 id<MTLComputePipelineState> psoRouted;
+id<MTLComputePipelineState> psoSparseScores, psoSparseValues, psoSparseMerge;
 id<MTLComputePipelineState> psoSwiGlu, psoReduce, psoQuant, psoResidual, psoResidualSave;
 id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine, psoMixCombineQuant;
 id<MTLComputePipelineState> psoDeltaConv, psoDeltaRecur, psoDeltaGate;
@@ -272,6 +273,9 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoDeltaConv = makePso(lib, @"pmoe_delta_conv_norm");
         psoDeltaRecur = makePso(lib, @"pmoe_delta_recur");
         psoDeltaGate = makePso(lib, @"pmoe_delta_norm_gate");
+        psoSparseScores = makePso(lib, @"pmoe_sparse_scores");
+        psoSparseValues = makePso(lib, @"pmoe_sparse_values");
+        psoSparseMerge = makePso(lib, @"pmoe_sparse_merge");
         if (!psoF32_1row || !psoF32_1 || !psoF32_n ||
             !psoBF16_1row || !psoBF16_1 || !psoBF16_n ||
             !psoQ8_1row || !psoQ8_1 || !psoQ8_n ||
@@ -1250,6 +1254,70 @@ extern "C" bool pm_gpu_moe_mixer(
             std::memcpy(projections[i].result, (char *)output.contents + offsets[i],
                         tokenCount * projections[i].rows * sizeof(float));
         }
+        return true;
+    }
+}
+
+// Reuse the synchronous projection arena. Even a four-token tail with 2051
+// visible positions per token (33 partitions) fits in the existing 8 MiB.
+extern "C" bool pm_gpu_sparse(const uint8_t *const *rows, const uint32_t *counts,
+                              const int8_t *q, const float *d, size_t tokens,
+                              float *result, uint64_t *ns) {
+    @autoreleasepool {
+        lastError[0] = 0;
+        std::lock_guard<std::mutex> guard(lock);
+        if (!psoSparseScores || !psoSparseValues || !psoSparseMerge ||
+            !tokens || tokens > 4 || !rows || !counts || !q || !d || !result || !ns) return false;
+        struct { uint32_t visible[4], span, parts; } p = {};
+        for (size_t t = 0; t < tokens; ++t) {
+            if (!counts[t] || counts[t] > 2051) return false;
+            p.visible[t] = counts[t];
+            p.parts = std::max(p.parts, (counts[t] + 63u) / 64u);
+        }
+        p.span = p.parts * 64;
+        const size_t heads = tokens * 16;
+        const size_t scoreOffset = align256(tokens * p.span * 576);
+        const size_t partOffset = scoreOffset + align256(heads * p.span * sizeof(float));
+        if (partOffset + heads * p.parts * 260 * sizeof(float) > output.length) return false;
+        auto *dst = static_cast<uint8_t *>(output.contents);
+        for (size_t t = 0; t < tokens; ++t) {
+            for (uint32_t j = 0; j < counts[t]; ++j) {
+                std::memcpy(dst + (t * p.span + j) * 576, *rows++, 576);
+            }
+        }
+        std::memcpy(activation.contents, q, heads * 256);
+        std::memcpy(scales.contents, d, heads * 8 * sizeof(float));
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e =
+            [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!e) return false;
+        auto launch = [&](size_t threads) {
+            [e dispatchThreads:MTLSizeMake(threads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+        [e setComputePipelineState:psoSparseScores];
+        [e setBuffer:output offset:0 atIndex:0];
+        [e setBuffer:activation offset:0 atIndex:1];
+        [e setBuffer:scales offset:0 atIndex:2];
+        [e setBuffer:output offset:scoreOffset atIndex:3];
+        [e setBytes:&p length:sizeof(p) atIndex:4];
+        launch(heads * p.span * 8);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [e setComputePipelineState:psoSparseValues];
+        [e setBuffer:output offset:0 atIndex:0];
+        [e setBuffer:output offset:scoreOffset atIndex:1];
+        [e setBuffer:output offset:partOffset atIndex:2];
+        [e setBytes:&p length:sizeof(p) atIndex:3];
+        launch(heads * p.parts * 32);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [e setComputePipelineState:psoSparseMerge];
+        [e setBuffer:output offset:partOffset atIndex:0];
+        [e setBuffer:mixIn offset:0 atIndex:1];
+        [e setBytes:&p length:sizeof(p) atIndex:2];
+        launch(heads * 32);
+        [e endEncoding];
+        if (!finish(command, "sparse Q4 attention", ns)) return false;
+        std::memcpy(result, mixIn.contents, heads * 256 * sizeof(float));
         return true;
     }
 }
