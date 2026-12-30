@@ -106,6 +106,7 @@ pub struct Ring {
     sender: Option<mpsc::SyncSender<Job>>,
     workers: Vec<thread::JoinHandle<()>>,
     capacity: usize,
+    ceiling: usize,
     stride: usize,
     entries: Vec<HashMap<usize, Entry>>,
     resident: usize,
@@ -189,6 +190,7 @@ impl Ring {
             sender: Some(sender),
             workers,
             capacity,
+            ceiling: capacity,
             stride,
             entries: (0..layers).map(|_| HashMap::new()).collect(),
             resident: 0,
@@ -206,6 +208,31 @@ impl Ring {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+    pub fn max_capacity(&self) -> usize {
+        self.ceiling
+    }
+    pub fn resident(&self) -> usize {
+        self.resident
+    }
+    /// Change the working set within the original allocation budget. Slots
+    /// borrowed by a worker or active projection stay alive until released.
+    pub fn resize(&mut self, slots: usize) {
+        let desired = slots.clamp(1, self.ceiling);
+        if desired != self.capacity {
+            self.capacity = desired;
+            // Both quota and frequency bonus depend on the current budget.
+            self.minima.fill(None);
+        }
+        self.trim();
+    }
+    fn trim(&mut self) {
+        while self.resident > self.capacity {
+            let Some(key) = self.pick_victim(0) else {
+                break;
+            };
+            self.remove(key);
+        }
+    }
     pub fn bytes_per_slot(&self) -> usize {
         self.stride
     }
@@ -219,6 +246,8 @@ impl Ring {
         if layer >= self.layer_steps.len() {
             return 0;
         }
+        // A prior pressure notification may have found pinned I/O slots.
+        self.trim();
         self.lookahead[layer].advance();
         self.minima[layer] = None;
         let step = self.layer_steps[layer] + 1;
@@ -382,7 +411,7 @@ impl Ring {
             }));
         }
         let size = p.iter().map(Tensor::plane_size).sum();
-        let slot = if self.resident == self.capacity {
+        let slot = if self.resident >= self.capacity {
             let Some(victim) = self.pick_victim(key.0) else {
                 return Ok(None);
             };
@@ -466,6 +495,7 @@ mod tests {
             sender: None,
             workers: vec![],
             capacity,
+            ceiling: capacity,
             stride: 64,
             entries: (0..layers).map(|_| HashMap::new()).collect(),
             resident: 0,
@@ -534,6 +564,34 @@ mod tests {
             );
         }
         ring
+    }
+
+    #[test]
+    fn resize_keeps_live_pins_and_rebuilds_eviction_scores() {
+        let mut ring = fill_test_cache(161, 7);
+        for layer in 0..7 {
+            assert_eq!(ring.pick_victim(layer), scan(&ring, layer));
+        }
+        let pins: Vec<_> = ring.entries.iter().map(|e| e[&0].slot.clone()).collect();
+        ring.resize(83);
+        assert_eq!(ring.resident(), 83);
+        for layer in 0..7 {
+            assert_eq!(ring.pick_victim(layer), scan(&ring, layer));
+        }
+        ring.resize(2);
+        assert_eq!(ring.capacity(), 2);
+        assert_eq!(ring.resident(), 7);
+        assert!(ring.pick_victim(0).is_none());
+        for (i, pin) in pins.iter().enumerate() {
+            assert!(Arc::ptr_eq(pin, &ring.entries[i][&0].slot));
+        }
+        drop(pins);
+        ring.begin_layer(0);
+        assert_eq!(ring.resident(), 2);
+        ring.resize(usize::MAX);
+        assert_eq!(ring.capacity(), 161);
+        assert_eq!(ring.resident(), 2);
+        assert_eq!(ring.pick_victim(1), scan(&ring, 1));
     }
 
     #[test]

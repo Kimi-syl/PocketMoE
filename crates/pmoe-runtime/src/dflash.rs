@@ -405,6 +405,11 @@ impl Draft {
             policy: DraftPolicy::default(),
         })
     }
+    // Safe between blocks. The draft context and unencoded features remain
+    // valid, only the rollback tape for the previous block is discarded.
+    pub(super) fn release_scratch(&mut self) {
+        self.trace = BatchTrace::default();
+    }
     pub fn reset(&mut self, pos: usize) {
         self.policy.timing = DecodeTiming::default();
         self.policy.lookup_pause = 0;

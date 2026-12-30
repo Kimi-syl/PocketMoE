@@ -34,6 +34,12 @@ fn dflash_and_resume() -> Result<()> {
     let mut current = first;
     let mut all_verified = Vec::new();
     model.prefetch = true;
+    // A warning can arrive while a turn owns the session. Consume it at a
+    // layer boundary and compare post-rollback state to the cold oracle.
+    let before = model.cache_status();
+    model
+        .pressure_signal()
+        .store(true, std::sync::atomic::Ordering::Release);
     // Run 3 consecutive batched verify rounds to exercise both acceptance and
     // rollback paths and verify bit-exact parity on subsequent tokens.
     let mut remaining = 10usize;
@@ -56,6 +62,13 @@ fn dflash_and_resume() -> Result<()> {
             break;
         }
     }
+    let after = model.cache_status();
+    assert!(after.resident_bytes < before.resident_bytes && after.trims == 1);
+    assert_eq!(after.max_bytes, before.max_bytes);
+    println!(
+        "pressure bytes {} -> {} trims={}",
+        before.resident_bytes, after.resident_bytes, after.trims
+    );
     model.prefetch = false;
     let mut expected_next = first;
     for &id in &all_verified {
@@ -152,5 +165,16 @@ fn edited_agent_reply_reuses_prompt() -> Result<()> {
     cold.snapshot_state(&mut a);
     session.sequence().snapshot_state(&mut b);
     assert!(a == b, "edited continuation differs from cold replay");
+    let before = session.model.cache_status();
+    session
+        .model
+        .pressure_signal()
+        .store(true, std::sync::atomic::Ordering::Release);
+    session.service_pressure();
+    let after = session.model.cache_status();
+    assert!(after.resident_bytes < before.resident_bytes && after.trims == 1);
+    assert_eq!(session.sequence().tokens(), edit);
+    session.sequence().snapshot_state(&mut b);
+    assert!(a == b, "reclaiming idle slots changed active state");
     Ok(())
 }

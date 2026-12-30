@@ -1,5 +1,7 @@
 //! Text-only Qwen4-35B-A3B inference, independent of external tensor runtimes.
 mod attention;
+mod budget;
+pub use budget::CacheStatus;
 mod session;
 pub use session::{Session, Turn};
 mod dflash;
@@ -79,6 +81,7 @@ pub struct Model {
     head: Mixer,
     output: Matrix,
     ring: Ring,
+    budget: budget::Budget,
     pub metrics: Vec<LayerMetrics>,
     pub totals: [LayerMetrics; 40],
     pub prefetch: bool,
@@ -132,6 +135,7 @@ impl Model {
             head,
             output,
             ring,
+            budget: budget::Budget::default(),
             metrics: vec![],
             totals: std::array::from_fn(|layer| LayerMetrics {
                 layer,
@@ -258,6 +262,7 @@ impl Model {
         let head = &self.head;
         let output = &self.output;
         let ring = &mut self.ring;
+        let budget = &mut self.budget;
         let metrics_out = &mut self.metrics;
         let totals = &mut self.totals;
         let prefetch = self.prefetch;
@@ -485,14 +490,9 @@ impl Model {
                 metrics.expert_us = expert_start.elapsed().as_micros() as u64;
                 metrics.total_us = start.elapsed().as_micros() as u64;
                 metrics.metal_us = (pmoe_metal::gpu_ns() - metal_start) / 1000;
-                #[cfg(target_os = "ios")]
-                {
-                    unsafe extern "C" {
-                        fn os_proc_available_memory() -> usize;
-                    }
-                    // SAFETY: Apple's process memory query has no arguments.
-                    metrics.free_bytes = unsafe { os_proc_available_memory() };
-                }
+                let free = budget::available();
+                metrics.free_bytes = free.unwrap_or(0);
+                budget.poll(ring, free);
                 let total = &mut totals[i];
                 total.requests += metrics.requests;
                 total.free_bytes = metrics.free_bytes;

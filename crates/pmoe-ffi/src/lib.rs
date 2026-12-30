@@ -7,7 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -102,6 +102,7 @@ pub struct Handle {
     session: Mutex<Session>,
     profile: Mutex<Profile>,
     stop: AtomicBool,
+    pressure: Arc<AtomicBool>,
 }
 impl Handle {
     fn lock(&self) -> Result<MutexGuard<'_, Session>> {
@@ -123,7 +124,7 @@ pub unsafe extern "C" fn pmoe_open(config: *const Config) -> *mut Handle {
     boundary(std::ptr::null_mut(), || {
         let c = unsafe { config.as_ref() }.context("missing config")?;
         ensure!(
-            c.abi == 1 && c.flags & !3 == 0 && c.draft_max <= 6,
+            c.abi == 1 && c.flags & !7 == 0 && c.draft_max <= 6,
             "invalid ABI or configuration"
         );
         ensure!(
@@ -159,8 +160,10 @@ pub unsafe extern "C" fn pmoe_open(config: *const Config) -> *mut Handle {
                 .set_limit((c.draft_max > 0).then_some(c.draft_max as usize))?;
             Some(d)
         };
-        let session = Session::new(m, c.capacity as usize, draft, cp.as_deref())?;
+        let mut session = Session::new(m, c.capacity as usize, draft, cp.as_deref())?;
+        session.model.set_auto_cache(c.flags & 4 != 0);
         Ok(Box::into_raw(Box::new(Handle {
+            pressure: session.model.pressure_signal(),
             session: Mutex::new(session),
             profile: Mutex::default(),
             stop: AtomicBool::new(false),
@@ -186,6 +189,46 @@ pub unsafe extern "C" fn pmoe_stop(p: *const Handle) {
         h.stop.store(true, Ordering::Release);
     }
 }
+/// # Safety
+/// The handle stays live. Never wait for a concurrent generation to finish.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_memory_pressure(p: *const Handle) {
+    if let Some(h) = unsafe { p.as_ref() } {
+        h.pressure.store(true, Ordering::Release);
+        boundary((), || {
+            if let Ok(mut s) = h.session.try_lock() {
+                s.service_pressure();
+            }
+            Ok(())
+        });
+    }
+}
+
+#[repr(C)]
+pub struct Cache {
+    resident_bytes: u64,
+    budget_bytes: u64,
+    max_bytes: u64,
+    trims: u64,
+}
+
+/// # Safety
+/// Pass a live handle and a writable cache report outside token callbacks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_cache_status(p: *const Handle, out: *mut Cache) -> i32 {
+    boundary(-1, || {
+        let h = unsafe { p.as_ref() }.context("missing handle")?;
+        let state = h.lock()?.model.cache_status();
+        *unsafe { out.as_mut() }.context("missing cache report")? = Cache {
+            resident_bytes: state.resident_bytes as u64,
+            budget_bytes: state.budget_bytes as u64,
+            max_bytes: state.max_bytes as u64,
+            trims: state.trims,
+        };
+        Ok(0)
+    })
+}
+
 /// # Safety
 /// Valid handle, initialized prompt bytes, writable stats and a callback whose
 /// user data remains live. The callback must not reenter except for stop.
@@ -278,6 +321,7 @@ pub unsafe extern "C" fn pmoe_run(
             decode_ready_us: s.model.totals.iter().map(|m| m.ready_us).sum(),
             failures: prefill.failures + decode.failures,
         };
+        s.service_pressure();
         stats.generated = turn.output.len() as u64;
         stats.proposed = turn.proposed as u64;
         stats.accepted = turn.accepted as u64;

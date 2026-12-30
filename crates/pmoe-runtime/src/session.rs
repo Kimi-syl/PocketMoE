@@ -83,6 +83,20 @@ impl Session {
             prompt_state: PromptState::default(),
         })
     }
+    /// Drain any pressure notice that arrived between forward passes. A
+    /// rollback tape is live inside verify(), so free it only at a boundary.
+    pub fn service_pressure(&mut self) {
+        let m = &mut self.model;
+        if m.budget.pressure.load(std::sync::atomic::Ordering::Acquire) {
+            m.budget.poll(&mut m.ring, super::budget::available());
+        }
+        if std::mem::take(&mut m.budget.discard_scratch) {
+            self.prompt_state = PromptState::default();
+            if let Some(d) = &mut self.draft {
+                d.release_scratch();
+            }
+        }
+    }
     pub fn sequence(&self) -> &Sequence {
         &self.seq
     }
@@ -234,6 +248,7 @@ impl Session {
             "invalid prompt"
         );
         let start = Instant::now();
+        self.service_pressure();
         let fitted = self.fit(ids, reserve)?;
         let compacted = ids.len() - fitted.len();
         if self.invalid
@@ -277,10 +292,14 @@ impl Session {
             // window would be evicted before the first proposal.
             let keep_draft = idx * 8 + chunk.len() > draft_start;
             self.step_batch(chunk, is_last, keep_draft)?;
+            self.service_pressure();
         }
         // One rolling checkpoint is worthwhile on long multi-turn prompts.
         // Never retain an interrupted prefill or a partially evaluated suffix.
-        if self.seq.pos() >= 256 && self.seq.pos() == fitted.len() && self.seq.next_greedy.is_some()
+        if self.model.budget.hold == 0
+            && self.seq.pos() >= 256
+            && self.seq.pos() == fitted.len()
+            && self.seq.next_greedy.is_some()
         {
             self.prompt_state.capture(&self.seq);
         }
@@ -310,6 +329,7 @@ impl Session {
         let stop = self.tokenizer.eos;
         let mut remaining = limit;
         while remaining > 0 {
+            self.service_pressure();
             let anchor = self.seq.next_greedy.context("missing next token")?;
             if anchor == stop {
                 break;
@@ -340,6 +360,7 @@ impl Session {
                 break;
             }
         }
+        self.service_pressure();
         turn.decode_us = start.elapsed().as_micros() as u64;
         if self.checkpoint.is_some() {
             self.save()?;
