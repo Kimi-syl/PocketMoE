@@ -21,6 +21,24 @@ pub use pmoe_metal::{
 use recurrent::{Delta, DeltaReplay, Ple};
 use std::{path::Path, time::Instant};
 
+/// Identify the exact layer outputs a caller needs on the CPU. Chained
+/// commands can leave all other intermediate values in GPU storage.
+#[derive(Clone, Copy)]
+enum Capture {
+    None,
+    All,
+    Draft,
+}
+impl Capture {
+    fn wants(self, i: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Draft => dflash::TAPS.contains(&(i + 1)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct BatchTrace {
     state: pmoe_memory::RecurrentSnapshot,
@@ -127,7 +145,7 @@ impl Model {
         &self.arch
     }
     pub fn step(&mut self, seq: &mut Sequence, id: u32, logits: bool) -> Result<Vec<f32>> {
-        self.trace_step(seq, id, logits, |_, _| {})
+        self.step_inner(seq, id, logits, Capture::None, |_, _| {})
     }
     /// The observer runs synchronously and borrows the current layer output.
     /// If an I/O failure interrupts a step the recurrent state must be reset.
@@ -136,10 +154,22 @@ impl Model {
         seq: &mut Sequence,
         id: u32,
         logits: bool,
+        observe: impl FnMut(usize, &[f32]),
+    ) -> Result<Vec<f32>> {
+        self.step_inner(seq, id, logits, Capture::All, observe)
+    }
+    fn step_inner(
+        &mut self,
+        seq: &mut Sequence,
+        id: u32,
+        logits: bool,
+        capture: Capture,
         mut observe: impl FnMut(usize, &[f32]),
     ) -> Result<Vec<f32>> {
         let (hs, head_logits) =
-            self.trace_batch_inner(seq, &[id], None, logits, |i, rows| observe(i, &rows[0]))?;
+            self.trace_batch_inner(seq, &[id], None, logits, capture, |i, rows| {
+                observe(i, &rows[0])
+            })?;
         if !logits {
             return Ok(vec![]);
         }
@@ -178,15 +208,18 @@ impl Model {
         trace: Option<&mut BatchTrace>,
         observe: impl FnMut(usize, &[Vec<f32>]),
     ) -> Result<Vec<Vec<f32>>> {
-        Ok(self.trace_batch_inner(seq, ids, trace, false, observe)?.0)
+        Ok(self
+            .trace_batch_inner(seq, ids, trace, false, Capture::All, observe)?
+            .0)
     }
     #[allow(clippy::type_complexity)]
-    pub(crate) fn trace_batch_inner(
+    fn trace_batch_inner(
         &mut self,
         seq: &mut Sequence,
         ids: &[u32],
         mut trace: Option<&mut BatchTrace>,
         want_head_logits: bool,
+        capture: Capture,
         mut observe: impl FnMut(usize, &[Vec<f32>]),
     ) -> Result<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)> {
         let b = ids.len();
@@ -363,6 +396,7 @@ impl Model {
                                         next_delta,
                                         state,
                                         routers,
+                                        save_post_hs: capture.wants(i),
                                         replay: trace
                                             .as_deref_mut()
                                             .map(|tr| &mut tr.metal[next_slot]),
@@ -415,9 +449,10 @@ impl Model {
                         }
                     }
                     ChainOutcome::Delta(res) => {
-                        let post_hs = res.post_moe_hs.expect("missing post_moe_hs");
-                        observe(i, &post_hs);
-                        observed_already = true;
+                        if let Some(post_hs) = res.post_moe_hs {
+                            observe(i, &post_hs);
+                            observed_already = true;
+                        }
                         hs = res.hs;
                         if let Some(ref mut tr) = trace {
                             let next_slot = (i + 1) - (i + 1) / 4;
@@ -471,7 +506,7 @@ impl Model {
                 total.prefetched += metrics.prefetched;
                 total.prefetch_hits += metrics.prefetch_hits;
                 metrics_out.push(metrics);
-                if !observed_already {
+                if !observed_already && capture.wants(i) {
                     observe(i, &hs);
                 }
             }

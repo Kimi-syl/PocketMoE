@@ -219,8 +219,28 @@ pub fn softmax(x: &mut [f32]) {
     }
 }
 pub fn top(scores: &[f32], count: usize) -> Vec<usize> {
-    let mut idx: Vec<_> = (0..scores.len()).collect();
     let by_score = |&a: &usize, &b: &usize| scores[b].total_cmp(&scores[a]).then(a.cmp(&b));
+    // Draft selection only needs 16 candidates. A vocabulary-sized permutation
+    // costs almost 2 MiB per position and adds random reads to a linear scan.
+    if count == 0 {
+        return Vec::new();
+    }
+    if count <= 16 && scores.len() >= 4096 {
+        let mut best: Vec<_> = (0..count).collect();
+        best.sort_unstable_by(by_score);
+        let mut floor = scores[best[count - 1]];
+        for (i, &v) in scores.iter().enumerate().skip(count) {
+            // Earlier indices win ties, including duplicate infinities / NaNs.
+            if v.total_cmp(&floor).is_gt() {
+                let j = best.partition_point(|&id| !scores[id].total_cmp(&v).is_lt());
+                best.copy_within(j..count - 1, j + 1);
+                best[j] = i;
+                floor = scores[best[count - 1]];
+            }
+        }
+        return best;
+    }
+    let mut idx: Vec<_> = (0..scores.len()).collect();
     if count < idx.len() {
         idx.select_nth_unstable_by(count, by_score);
         idx.truncate(count);
@@ -276,6 +296,27 @@ pub fn conv(x: &mut [f32], hist: &mut [f32], w: &[f32], dil: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_top_matches_full_ranking() {
+        let mut seed = 12494u32;
+        let random: Vec<_> = (0..9837)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                f32::from_bits(seed)
+            })
+            .collect();
+        let ascending: Vec<_> = (0..4150).map(|v| (v / 4) as f32).collect();
+        let mut uneven = vec![-0.; 4096];
+        uneven[256..512].fill(0.);
+        uneven[2999] = f32::INFINITY;
+        for scores in [random, ascending, uneven] {
+            let mut expected: Vec<_> = (0..scores.len()).collect();
+            expected.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            for count in [0, 1, 8, 15, 16, 17, 512] {
+                assert_eq!(top(&scores, count), expected[..count]);
+            }
+        }
+    }
     #[test]
     fn rotation_is_orthogonal() {
         let mut x: Vec<_> = (0..256).map(|i| (i % 29) as f32).collect();

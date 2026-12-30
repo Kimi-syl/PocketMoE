@@ -6,7 +6,7 @@ use pmoe_format::Archive;
 use rayon::prelude::*;
 use std::{collections::VecDeque, path::Path};
 
-const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
+pub(super) const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
 const SWA: usize = 2048;
 #[derive(Debug)]
 pub struct DraftPolicy {
@@ -347,11 +347,9 @@ impl Draft {
             self.reset(seq.pos());
         }
         let mut features = Vec::with_capacity(10240);
-        let y = m.trace_step(seq, id, logits, |i, h| {
-            if TAPS.contains(&(i + 1)) {
-                for j in 0..2048 {
-                    features.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
-                }
+        let y = m.step_inner(seq, id, logits, super::Capture::Draft, |_, h| {
+            for j in 0..2048 {
+                features.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
             }
         })?;
         self.push_features(&[features])?;
@@ -411,15 +409,20 @@ impl Draft {
         }
         let mut features: Vec<Vec<f32>> =
             (0..ids.len()).map(|_| Vec::with_capacity(10240)).collect();
-        let hs = m.trace_batch(seq, ids, None, |i, batch_h| {
-            if TAPS.contains(&(i + 1)) {
+        let (hs, _) = m.trace_batch_inner(
+            seq,
+            ids,
+            None,
+            false,
+            super::Capture::Draft,
+            |_, batch_h| {
                 for (feat, h) in features.iter_mut().zip(batch_h) {
                     for j in 0..2048 {
                         feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
                     }
                 }
-            }
-        })?;
+            },
+        )?;
         self.push_features(&features)?;
         if !logits {
             return Ok(vec![]);
@@ -515,12 +518,11 @@ impl Draft {
             &ids,
             Some(&mut self.trace),
             b <= 4 && pmoe_metal::can_dispatch(),
-            |i, batch_h| {
-                if TAPS.contains(&(i + 1)) {
-                    for (feat, h) in features.iter_mut().zip(batch_h) {
-                        for j in 0..2048 {
-                            feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
-                        }
+            super::Capture::Draft,
+            |_, batch_h| {
+                for (feat, h) in features.iter_mut().zip(batch_h) {
+                    for j in 0..2048 {
+                        feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
                     }
                 }
             },

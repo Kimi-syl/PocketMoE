@@ -113,7 +113,15 @@ impl Session {
         } else {
             let hs = self
                 .model
-                .trace_batch(&mut self.seq, ids, None, |_, _| {})?;
+                .trace_batch_inner(
+                    &mut self.seq,
+                    ids,
+                    None,
+                    false,
+                    super::Capture::None,
+                    |_, _| {},
+                )?
+                .0;
             if logits {
                 let scores = self.model.logits_for(hs.last().unwrap())?;
                 self.seq.next_greedy = Some(super::greedy(&scores)?);
