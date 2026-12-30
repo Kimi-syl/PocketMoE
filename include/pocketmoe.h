@@ -11,6 +11,7 @@ extern "C" {
 #define PMOE_METAL 1u
 #define PMOE_PREFETCH 2u
 #define PMOE_AUTO_CACHE 4u /* grow back within cache_mib after pressure */
+#define PMOE_PROMPT_LOOKUP 8u /* verified copying when no draft is loaded */
 #define PMOE_ALLOW_COMPACT 1u
 #define PMOE_PARSE_CONTROL 2u
 #define PMOE_RESUME 4u
@@ -58,6 +59,7 @@ int32_t pmoe_profile(const PmoeHandle *handle, PmoeProfile *out);
    The caller can cancel through pmoe_stop. Discard interrupted samples. */
 #define PMOE_PROBE_DIRECT 0u
 #define PMOE_PROBE_ADAPTIVE 1u
+#define PMOE_PROBE_HISTORY 2u
 #define PMOE_PROBE_AGENT 0u
 #define PMOE_PROBE_COPY 1u
 typedef struct {

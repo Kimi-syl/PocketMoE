@@ -10,6 +10,7 @@ use std::{mem, time::Instant};
 pub enum ProbeMode {
     Direct,
     Adaptive,
+    History,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Workload {
@@ -39,6 +40,7 @@ struct Trial<'a> {
     invalid: bool,
     draft: Option<Draft>,
     context: Option<DraftContext>,
+    history: Option<crate::dflash::History>,
     metrics: Vec<LayerMetrics>,
     totals: [LayerMetrics; 40],
     chained: bool,
@@ -54,7 +56,7 @@ fn empty_metrics() -> [LayerMetrics; 40] {
 impl<'a> Trial<'a> {
     fn new(s: &'a mut Session, mode: ProbeMode) -> Result<Self> {
         ensure!(
-            mode == ProbeMode::Direct || s.draft.is_some(),
+            mode != ProbeMode::Adaptive || s.draft.is_some(),
             "adaptive trial needs DFlash2"
         );
         // A fresh recurrent state plus verification tape can exceed 128 MiB.
@@ -72,12 +74,14 @@ impl<'a> Trial<'a> {
             invalid: mem::take(&mut s.invalid),
             draft: None,
             context: None,
+            history: s.history.take(),
             metrics: mem::take(&mut s.model.metrics),
             totals: mem::replace(&mut s.model.totals, empty_metrics()),
             chained: mem::replace(&mut s.model.chained, true),
             session: s,
         };
-        if mode == ProbeMode::Direct {
+        trial.session.set_prompt_lookup(mode == ProbeMode::History);
+        if mode != ProbeMode::Adaptive {
             trial.draft = trial.session.draft.take();
         } else if let Some(d) = &mut trial.session.draft {
             let mut context = DraftContext::default();
@@ -95,6 +99,9 @@ impl Drop for Trial<'_> {
         s.checkpoint = self.checkpoint.take();
         if s.model.budget.hold == 0 {
             s.prompt_state = mem::take(&mut self.prompt);
+            s.history = self.history.take();
+        } else {
+            s.set_prompt_lookup(self.history.is_some());
         }
         s.epoch = self.epoch;
         s.saved = self.saved;
@@ -151,7 +158,7 @@ impl Session {
         let cancelled = || stopped() || (pmoe_metal::active() && !pmoe_metal::can_dispatch());
         let start = Instant::now();
         let before = GpuCounters::read();
-        let mut turn = s.prefill_until(&ids, limit, &cancelled)?;
+        let mut turn = s.prefill_until(&ids, limit, cancelled)?;
         let prefilled = GpuCounters::read();
         s.model.totals = empty_metrics();
         let mut first_token_us = 0;
@@ -167,9 +174,12 @@ impl Session {
             })?;
         }
         let decode = GpuCounters::read().since(prefilled);
-        let (lookup_accepted, lookup_proposed) = s.draft.as_ref().map_or((0, 0), |d| {
-            (d.policy.lookup_accepted, d.policy.lookup_proposed)
-        });
+        let (lookup_accepted, lookup_proposed) = s
+            .draft
+            .as_ref()
+            .map_or((turn.accepted, turn.proposed), |d| {
+                (d.policy.lookup_accepted, d.policy.lookup_proposed)
+            });
         Ok(Probe {
             turn,
             first_token_us,

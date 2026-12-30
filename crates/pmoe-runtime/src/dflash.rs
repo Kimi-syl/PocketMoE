@@ -650,50 +650,9 @@ impl Draft {
         } else {
             self.propose(m, anchor, n)?
         };
-        let mut ids = Vec::with_capacity(1 + guesses.len());
-        ids.push(anchor);
-        ids.extend_from_slice(&guesses);
-        let b = ids.len();
-        let base_pos = seq.pos();
-        let mut features: Vec<Vec<f32>> = (0..b).map(|_| Vec::with_capacity(10240)).collect();
-        let (hs, pre_logits) = m.trace_batch_inner(
-            seq,
-            &ids,
-            Some(&mut self.trace),
-            b <= 4 && pmoe_metal::can_dispatch(),
-            super::Capture::Draft,
-            |_, batch_h| {
-                for (feat, h) in features.iter_mut().zip(batch_h) {
-                    for j in 0..2048 {
-                        feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
-                    }
-                }
-            },
-        )?;
-        let mut verified = Vec::with_capacity(b);
-        let mut next = eos;
-        // Score four candidates per weight pass. Keep early exit on CPU.
-        let mut scores = pre_logits.unwrap_or_default().into_iter();
-        for j in 0..b {
-            if scores.len() == 0 {
-                if pmoe_metal::can_dispatch() {
-                    scores = m.logits_batch(&hs[j..(j + 4).min(b)]).into_iter();
-                } else {
-                    scores = vec![m.logits_for(&hs[j])?].into_iter();
-                }
-            }
-            let exact = greedy(&scores.next().unwrap())?;
-            verified.push(ids[j]);
-            if j + 1 == b || exact == eos || guesses.get(j) != Some(&exact) {
-                next = exact;
-                break;
-            }
-        }
+        let block = verify_block(m, seq, anchor, &guesses, eos, &mut self.trace, true)?;
+        let (verified, next, features) = (block.tokens, block.next, block.features);
         let accepted_count = verified.len();
-        if accepted_count < b {
-            m.rollback_batch(seq, base_pos, accepted_count, b, &mut self.trace);
-        }
-        seq.next_greedy = Some(next);
         if from_history {
             self.queue(features.into_iter().take(accepted_count))?;
             let accepted = accepted_count - 1;
@@ -722,6 +681,119 @@ impl Draft {
                 .record(true, started.elapsed().as_secs_f64() * 1e6, accepted_count);
         }
         Ok((verified, next))
+    }
+}
+
+struct Verified {
+    tokens: Vec<u32>,
+    next: u32,
+    features: Vec<Vec<f32>>,
+}
+
+/// Both neural and prompt-only guesses must pass the same greedy target
+/// verification. Replay only the accepted prefix of the recurrent state.
+fn verify_block(
+    m: &mut Model,
+    seq: &mut Sequence,
+    anchor: u32,
+    guesses: &[u32],
+    eos: u32,
+    trace: &mut BatchTrace,
+    capture: bool,
+) -> Result<Verified> {
+    let mut ids = Vec::with_capacity(1 + guesses.len());
+    ids.push(anchor);
+    ids.extend_from_slice(guesses);
+    let b = ids.len();
+    let base_pos = seq.pos();
+    let mut features: Vec<Vec<f32>> = if capture {
+        (0..b).map(|_| Vec::with_capacity(10240)).collect()
+    } else {
+        Vec::new()
+    };
+    let (hs, pre_logits) = m.trace_batch_inner(
+        seq,
+        &ids,
+        Some(trace),
+        b <= 4 && pmoe_metal::can_dispatch(),
+        if capture {
+            super::Capture::Draft
+        } else {
+            super::Capture::None
+        },
+        |_, batch_h| {
+            for (feat, h) in features.iter_mut().zip(batch_h) {
+                for j in 0..2048 {
+                    feat.push(0.25 * (h[j] + h[2048 + j] + h[4096 + j] + h[6144 + j]));
+                }
+            }
+        },
+    )?;
+    let mut verified = Vec::with_capacity(b);
+    let mut next = eos;
+    // Score four candidates per weight pass. Keep early exit on CPU.
+    let mut scores = pre_logits.unwrap_or_default().into_iter();
+    for j in 0..b {
+        if scores.len() == 0 {
+            if pmoe_metal::can_dispatch() {
+                scores = m.logits_batch(&hs[j..(j + 4).min(b)]).into_iter();
+            } else {
+                scores = vec![m.logits_for(&hs[j])?].into_iter();
+            }
+        }
+        let exact = greedy(&scores.next().unwrap())?;
+        verified.push(ids[j]);
+        if j + 1 == b || exact == eos || guesses.get(j) != Some(&exact) {
+            next = exact;
+            break;
+        }
+    }
+    let accepted_count = verified.len();
+    if accepted_count < b {
+        m.rollback_batch(seq, base_pos, accepted_count, b, trace);
+    }
+    seq.next_greedy = Some(next);
+
+    Ok(Verified {
+        tokens: verified,
+        next,
+        features,
+    })
+}
+
+/// Bounded prompt lookup when no DFlash2 archive is loaded. The matching
+/// prefix must already be in committed target history. A miss costs a scan,
+/// with no feature taps, draft model, or additional vocabulary pass.
+#[derive(Default)]
+pub(crate) struct History {
+    trace: BatchTrace,
+    pause: usize,
+}
+impl History {
+    pub(crate) fn predict(
+        &mut self,
+        m: &mut Model,
+        seq: &mut Sequence,
+        anchor: u32,
+        limit: usize,
+        eos: u32,
+    ) -> Result<(Vec<u32>, usize)> {
+        ensure!(limit > 0 && seq.pos() < seq.capacity(), "no room to verify");
+        let room = (limit - 1).min(seq.capacity() - seq.pos() - 1);
+        let guesses = if self.pause == 0 {
+            prompt_continuation(seq.tokens(), anchor, room.min(3), eos)
+        } else {
+            &[]
+        };
+        if guesses.is_empty() {
+            self.pause = self.pause.saturating_sub(1);
+            m.step(seq, anchor, true)?;
+            return Ok((vec![anchor], 0));
+        }
+        let guesses = guesses.to_vec();
+        let block = verify_block(m, seq, anchor, &guesses, eos, &mut self.trace, false)?;
+        self.pause = if block.tokens.len() == 1 { 8 } else { 0 };
+        Ok((block.tokens, guesses.len()))
     }
 }
 

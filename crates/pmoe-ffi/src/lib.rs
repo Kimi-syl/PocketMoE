@@ -146,7 +146,7 @@ pub unsafe extern "C" fn pmoe_open(config: *const Config) -> *mut Handle {
     boundary(std::ptr::null_mut(), || {
         let c = unsafe { config.as_ref() }.context("missing config")?;
         ensure!(
-            c.abi == 1 && c.flags & !7 == 0 && c.draft_max <= 6,
+            c.abi == 1 && c.flags & !15 == 0 && c.draft_max <= 6,
             "invalid ABI or configuration"
         );
         ensure!(
@@ -184,6 +184,7 @@ pub unsafe extern "C" fn pmoe_open(config: *const Config) -> *mut Handle {
         };
         let mut session = Session::new(m, c.capacity as usize, draft, cp.as_deref())?;
         session.model.set_auto_cache(c.flags & 4 != 0);
+        session.set_prompt_lookup(c.flags & 8 != 0);
         Ok(Box::into_raw(Box::new(Handle {
             pressure: session.model.pressure_signal(),
             session: Mutex::new(session),
@@ -287,6 +288,7 @@ pub unsafe extern "C" fn pmoe_probe(
         let mode = match mode {
             0 => ProbeMode::Direct,
             1 => ProbeMode::Adaptive,
+            2 => ProbeMode::History,
             _ => anyhow::bail!("invalid benchmark mode"),
         };
         let task = match task {
@@ -348,7 +350,6 @@ pub unsafe extern "C" fn pmoe_run(
         let start = Instant::now();
         let unlimited = max_tokens == 0;
         let reserve = if unlimited { 1 } else { max_tokens as usize };
-        let before = s.draft.as_ref().map_or(0, |d| d.policy.rounds);
         let start_gpu = GpuCounters::read();
         let mut turn = if flags & 4 != 0 {
             ensure!(len == 0, "resume does not accept a prompt");
@@ -406,7 +407,7 @@ pub unsafe extern "C" fn pmoe_run(
         stats.generated = turn.output.len() as u64;
         stats.proposed = turn.proposed as u64;
         stats.accepted = turn.accepted as u64;
-        stats.rounds = (s.draft.as_ref().map_or(0, |d| d.policy.rounds) - before) as u64;
+        stats.rounds = turn.rounds as u64;
         stats.decode_us = turn.decode_us;
         stats.epoch = s.epoch();
         stats.stopped = stopped() as u32;
@@ -590,13 +591,20 @@ mod tests {
         let manifest = dir.path().join("pmoe-state-v1/current.pstate");
         let durable = std::fs::read(&manifest)?;
         let mut report = ProbeReport::default();
-        assert_eq!(unsafe { pmoe_probe(p, 2, 0, &mut report) }, -1);
+        assert_eq!(unsafe { pmoe_probe(p, 3, 0, &mut report) }, -1);
         assert_eq!(unsafe { pmoe_probe(p, 0, 2, &mut report) }, -1);
         for task in [0, 1] {
             let mut reference = Vec::new();
-            for mode in [0, 1] {
+            for mode in [0, 1, 2] {
                 assert_eq!(unsafe { pmoe_probe(p, mode, task, &mut report) }, 0);
                 assert_eq!(report.stopped, 0);
+                if mode == 2 {
+                    assert_eq!(report.lookup_proposed, report.proposed);
+                    assert_eq!(report.lookup_accepted, report.accepted);
+                    if task == 1 && !metal {
+                        assert!(report.lookup_accepted > 0);
+                    }
+                }
                 assert!(report.generated > 0 && report.generated <= 16);
                 assert_eq!(report.profile.failures, 0);
                 assert!(
@@ -608,7 +616,7 @@ mod tests {
                 }
                 assert_eq!(ids, &reference);
                 eprintln!(
-                    "isolated task={task} adaptive={mode} prompt={} n={} tps={:.3} accepted={}/{} lookup={}/{}",
+                    "isolated task={task} mode={mode} prompt={} n={} tps={:.3} accepted={}/{} lookup={}/{}",
                     report.prompt_tokens,
                     report.generated,
                     report.generated as f64 * 1e6 / report.decode_us as f64,

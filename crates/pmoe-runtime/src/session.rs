@@ -13,6 +13,7 @@ pub struct Turn {
     pub compacted: usize,
     pub output: Vec<u32>,
     pub proposed: usize,
+    pub rounds: usize,
     pub accepted: usize,
     pub prefill_us: u64,
     pub decode_us: u64,
@@ -51,6 +52,7 @@ pub struct Session {
     pub model: Model,
     pub tokenizer: Tokenizer,
     pub draft: Option<Draft>,
+    history: Option<super::dflash::History>,
     seq: Sequence,
     epoch: u64,
     checkpoint: Option<Checkpoint>,
@@ -77,6 +79,7 @@ impl Session {
             model,
             tokenizer,
             draft,
+            history: None,
             seq,
             epoch: 0,
             checkpoint,
@@ -84,6 +87,11 @@ impl Session {
             saved: false,
             prompt_state: PromptState::default(),
         })
+    }
+    /// Use prompt-only speculation when no neural drafter is active.
+    /// Direct benchmarks and callers retain ordinary greedy decode by default.
+    pub fn set_prompt_lookup(&mut self, enabled: bool) {
+        self.history = enabled.then(Default::default);
     }
     /// Drain any pressure notice that arrived between forward passes. A
     /// rollback tape is live inside verify(), so free it only at a boundary.
@@ -94,6 +102,7 @@ impl Session {
         }
         if std::mem::take(&mut m.budget.discard_scratch) {
             self.prompt_state = PromptState::default();
+            self.set_prompt_lookup(self.history.is_some());
             if let Some(d) = &mut self.draft {
                 d.release_scratch();
             }
@@ -107,6 +116,7 @@ impl Session {
     }
     pub fn reset(&mut self) {
         self.seq.reset();
+        self.set_prompt_lookup(self.history.is_some());
         self.saved = false;
         self.prompt_state = PromptState::default();
         self.model.totals = std::array::from_fn(|layer| super::LayerMetrics {
@@ -146,6 +156,7 @@ impl Session {
         self.saved = true;
         self.prompt_state = PromptState::default();
         self.seq = s;
+        self.set_prompt_lookup(self.history.is_some());
         self.epoch = epoch;
         self.invalid = false;
         if let Some(d) = &mut self.draft {
@@ -343,7 +354,19 @@ impl Session {
                 let (batch, _) =
                     d.verify(&mut self.model, &mut self.seq, anchor, remaining, stop)?;
                 self.invalid = false;
-                turn.proposed += d.policy.proposed - before;
+                let proposed = d.policy.proposed - before;
+                turn.rounds += usize::from(proposed > 0);
+                turn.proposed += proposed;
+                turn.accepted += batch.len() - 1;
+                batch
+            } else if let Some(h) = &mut self.history {
+                self.saved = false;
+                self.invalid = true;
+                let (batch, proposed) =
+                    h.predict(&mut self.model, &mut self.seq, anchor, remaining, stop)?;
+                self.invalid = false;
+                turn.rounds += usize::from(proposed > 0);
+                turn.proposed += proposed;
                 turn.accepted += batch.len() - 1;
                 batch
             } else {
