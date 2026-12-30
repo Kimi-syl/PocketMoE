@@ -54,6 +54,19 @@ typedef struct {
     uint64_t failures;
 } PmoeProfile;
 int32_t pmoe_profile(const PmoeHandle *handle, PmoeProfile *out);
+/* Isolated trial on the loaded weights. Never reads or replaces chat history.
+   The caller can cancel through pmoe_stop. Discard interrupted samples. */
+#define PMOE_PROBE_DIRECT 0u
+#define PMOE_PROBE_ADAPTIVE 1u
+#define PMOE_PROBE_AGENT 0u
+#define PMOE_PROBE_COPY 1u
+typedef struct {
+    PmoeProfile profile;
+    uint64_t prompt_tokens, prefill_us, first_token_us, decode_us;
+    uint64_t hits, requests, proposed, accepted, lookup_proposed, lookup_accepted;
+    uint32_t generated, stopped, ids[16];
+} PmoeProbe;
+int32_t pmoe_probe(const PmoeHandle *handle, uint32_t mode, uint32_t task, PmoeProbe *out);
 const char *pmoe_gpu_diagnostic(void); /* last device failure, borrowed like pmoe_error */
 void pmoe_set_background(uint32_t background); /* process-wide, no session lock */
 /* Layer counts cover decode only, reset after each prompt. */

@@ -1,6 +1,8 @@
 //! C entry points. See include/pocketmoe.h for pointer lifetime and threading rules.
 use anyhow::{Context, Result, ensure};
-use pmoe_runtime::{Draft, GpuCounters, Model, Session, Turn, enable_metal, using_metal};
+use pmoe_runtime::{
+    Draft, GpuCounters, Model, ProbeMode, Session, Turn, Workload, enable_metal, using_metal,
+};
 use std::{
     cell::RefCell,
     ffi::{CStr, CString, c_char, c_void},
@@ -82,6 +84,26 @@ pub struct Profile {
     decode_expert_us: u64,
     decode_ready_us: u64,
     failures: u64,
+}
+
+impl Profile {
+    fn measured(
+        prefill: GpuCounters,
+        decode: GpuCounters,
+        layers: &[pmoe_runtime::LayerMetrics],
+    ) -> Self {
+        Profile {
+            prefill_commands: prefill.commands,
+            prefill_gpu_us: prefill.gpu_ns / 1000,
+            decode_commands: decode.commands,
+            decode_gpu_us: decode.gpu_ns / 1000,
+            decode_dispatch_us: decode.wall_ns / 1000,
+            decode_attention_us: layers.iter().map(|m| m.attention_us).sum(),
+            decode_expert_us: layers.iter().map(|m| m.expert_us).sum(),
+            decode_ready_us: layers.iter().map(|m| m.ready_us).sum(),
+            failures: prefill.failures + decode.failures,
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -229,6 +251,75 @@ pub unsafe extern "C" fn pmoe_cache_status(p: *const Handle, out: *mut Cache) ->
     })
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct ProbeReport {
+    profile: Profile,
+    prompt_tokens: u64,
+    prefill_us: u64,
+    first_token_us: u64,
+    decode_us: u64,
+    hits: u64,
+    requests: u64,
+    proposed: u64,
+    accepted: u64,
+    lookup_proposed: u64,
+    lookup_accepted: u64,
+    generated: u32,
+    stopped: u32,
+    ids: [u32; 16],
+}
+
+/// # Safety
+/// Pass a live handle and writable report outside token callbacks.
+/// Uses a built-in prompt, carries no user transcript into the trial.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pmoe_probe(
+    p: *const Handle,
+    mode: u32,
+    task: u32,
+    out: *mut ProbeReport,
+) -> i32 {
+    boundary(-1, || {
+        let h = unsafe { p.as_ref() }.context("missing handle")?;
+        let out = unsafe { out.as_mut() }.context("missing probe report")?;
+        *out = ProbeReport::default();
+        let mode = match mode {
+            0 => ProbeMode::Direct,
+            1 => ProbeMode::Adaptive,
+            _ => anyhow::bail!("invalid benchmark mode"),
+        };
+        let task = match task {
+            0 => Workload::Agent,
+            1 => Workload::Copy,
+            _ => anyhow::bail!("invalid benchmark prompt"),
+        };
+        let mut s = h.lock()?;
+        h.stop.store(false, Ordering::Release);
+        let probe = s.probe(mode, task, || h.stop.load(Ordering::Acquire))?;
+        let turn = &probe.turn;
+        ensure!(
+            turn.output.len() <= out.ids.len(),
+            "benchmark exceeded its token limit"
+        );
+        out.profile = Profile::measured(probe.prefill, probe.decode, &probe.layers);
+        out.prompt_tokens = turn.evaluated as u64;
+        out.prefill_us = turn.prefill_us;
+        out.first_token_us = probe.first_token_us;
+        out.decode_us = turn.decode_us;
+        out.hits = probe.layers.iter().map(|l| l.cache_hits as u64).sum();
+        out.requests = probe.layers.iter().map(|l| l.requests).sum();
+        out.proposed = turn.proposed as u64;
+        out.accepted = turn.accepted as u64;
+        out.lookup_proposed = probe.lookup_proposed as u64;
+        out.lookup_accepted = probe.lookup_accepted as u64;
+        out.generated = turn.output.len() as u32;
+        out.stopped = probe.stopped as u32;
+        out.ids[..turn.output.len()].copy_from_slice(&turn.output);
+        Ok(0)
+    })
+}
+
 /// # Safety
 /// Valid handle, initialized prompt bytes, writable stats and a callback whose
 /// user data remains live. The callback must not reenter except for stop.
@@ -310,17 +401,7 @@ pub unsafe extern "C" fn pmoe_run(
         }
         let prefill = after_prefill.since(start_gpu);
         let decode = GpuCounters::read().since(after_prefill);
-        *h.profile.lock().unwrap() = Profile {
-            prefill_commands: prefill.commands,
-            prefill_gpu_us: prefill.gpu_ns / 1000,
-            decode_commands: decode.commands,
-            decode_gpu_us: decode.gpu_ns / 1000,
-            decode_dispatch_us: decode.wall_ns / 1000,
-            decode_attention_us: s.model.totals.iter().map(|m| m.attention_us).sum(),
-            decode_expert_us: s.model.totals.iter().map(|m| m.expert_us).sum(),
-            decode_ready_us: s.model.totals.iter().map(|m| m.ready_us).sum(),
-            failures: prefill.failures + decode.failures,
-        };
+        *h.profile.lock().unwrap() = Profile::measured(prefill, decode, &s.model.totals);
         s.service_pressure();
         stats.generated = turn.output.len() as u64;
         stats.proposed = turn.proposed as u64;
@@ -419,4 +500,140 @@ pub unsafe extern "C" fn pmoe_compact_ple(
         pmoe_format::ple::convert(unsafe { path(second)? }, unsafe { path(dest)? }, bits)?;
         Ok(0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_layout_and_argument_errors() {
+        assert_eq!(std::mem::size_of::<Profile>(), 72);
+        assert_eq!(std::mem::size_of::<ProbeReport>(), 224);
+        assert_eq!(std::mem::offset_of!(ProbeReport, ids), 160);
+        assert_eq!(std::mem::size_of::<Cache>(), 32);
+        // SAFETY: these entry points explicitly handle a null handle.
+        unsafe {
+            pmoe_memory_pressure(std::ptr::null());
+            assert_eq!(pmoe_probe(std::ptr::null(), 0, 0, std::ptr::null_mut()), -1);
+            assert_eq!(
+                pmoe_cache_status(std::ptr::null(), std::ptr::null_mut()),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Qwen4, PLE and DFlash2"]
+    fn isolated_probes_preserve_live_turn() -> Result<()> {
+        let packed = CString::new(std::env::var("PMOE_PACKED")?)?;
+        let ple = CString::new(std::env::var("PMOE_PLE")?)?;
+        let draft = CString::new(std::env::var("PMOE_DRAFT")?)?;
+        let dir = tempfile::tempdir()?;
+        let cp = CString::new(dir.path().to_string_lossy().as_bytes())?;
+        let metal = std::env::var_os("PMOE_METAL").is_some();
+        let config = Config {
+            abi: 1,
+            capacity: 1024,
+            cache_mib: 1536,
+            io_workers: 4,
+            flags: 2 | u32::from(metal),
+            draft_max: 3,
+            first: packed.as_ptr(),
+            ple: ple.as_ptr(),
+            draft: draft.as_ptr(),
+            checkpoint_dir: cp.as_ptr(),
+        };
+        // SAFETY: all paths and buffers outlive the calls, no concurrent close.
+        let p = unsafe { pmoe_open(&config) };
+        assert!(!p.is_null(), "{:?}", unsafe {
+            CStr::from_ptr(pmoe_error())
+        });
+        let handle = unsafe { Box::from_raw(p) };
+        let p = &*handle as *const Handle;
+        let prompt = b"fn main() {\n";
+        let mut stats = Stats::default();
+        unsafe {
+            assert_eq!(
+                pmoe_run(
+                    p,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    4,
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                    &mut stats
+                ),
+                0
+            );
+        }
+        let (mut saved_state, mut check_state) = (vec![], vec![]);
+        let (tokens, anchor, guesses, profile, epoch) = {
+            let mut s = handle.lock()?;
+            s.sequence().snapshot_state(&mut saved_state);
+            let anchor = s.sequence().next_greedy.unwrap();
+            let session = &mut *s;
+            let guesses = session
+                .draft
+                .as_mut()
+                .unwrap()
+                .propose(&session.model, anchor, 3)?;
+            (
+                session.sequence().tokens().to_vec(),
+                anchor,
+                guesses,
+                handle.profile.lock().unwrap().decode_commands,
+                session.epoch(),
+            )
+        };
+        let manifest = dir.path().join("pmoe-state-v1/current.pstate");
+        let durable = std::fs::read(&manifest)?;
+        let mut report = ProbeReport::default();
+        assert_eq!(unsafe { pmoe_probe(p, 2, 0, &mut report) }, -1);
+        assert_eq!(unsafe { pmoe_probe(p, 0, 2, &mut report) }, -1);
+        for task in [0, 1] {
+            let mut reference = Vec::new();
+            for mode in [0, 1] {
+                assert_eq!(unsafe { pmoe_probe(p, mode, task, &mut report) }, 0);
+                assert_eq!(report.stopped, 0);
+                assert!(report.generated > 0 && report.generated <= 16);
+                assert_eq!(report.profile.failures, 0);
+                assert!(
+                    report.requests > 0 && report.hits <= report.requests && report.decode_us > 0
+                );
+                let ids = &report.ids[..report.generated as usize];
+                if mode == 0 {
+                    reference = ids.to_vec();
+                }
+                assert_eq!(ids, &reference);
+                eprintln!(
+                    "isolated task={task} adaptive={mode} prompt={} n={} tps={:.3} accepted={}/{} lookup={}/{}",
+                    report.prompt_tokens,
+                    report.generated,
+                    report.generated as f64 * 1e6 / report.decode_us as f64,
+                    report.accepted,
+                    report.proposed,
+                    report.lookup_accepted,
+                    report.lookup_proposed
+                );
+            }
+        }
+        let mut s = handle.lock()?;
+        let cancelled = s.probe(ProbeMode::Adaptive, Workload::Agent, || true)?;
+        assert!(cancelled.stopped && cancelled.turn.output.is_empty());
+        s.sequence().snapshot_state(&mut check_state);
+        assert!(saved_state == check_state);
+        assert_eq!(s.sequence().tokens(), tokens);
+        assert_eq!(s.sequence().next_greedy, Some(anchor));
+        assert_eq!(s.epoch(), epoch);
+        assert_eq!(s.save()?.bytes_written, 0);
+        assert_eq!(std::fs::read(&manifest)?, durable);
+        assert_eq!(handle.profile.lock().unwrap().decode_commands, profile);
+        let s = &mut *s;
+        let d = s.draft.as_mut().unwrap();
+        assert_eq!(d.policy.length(), 3);
+        assert_eq!(d.propose(&s.model, anchor, 3)?, guesses);
+        Ok(())
+    }
 }

@@ -3,7 +3,7 @@ mod attention;
 mod budget;
 pub use budget::CacheStatus;
 mod session;
-pub use session::{Session, Turn};
+pub use session::{Probe, ProbeMode, Session, Turn, Workload};
 mod dflash;
 pub use dflash::{Draft, DraftPolicy};
 mod math;

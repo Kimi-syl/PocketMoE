@@ -1,7 +1,9 @@
+mod probe;
 use super::{Draft, Model, Sequence};
 use anyhow::{Context, Result, ensure};
 use pmoe_memory::{Checkpoint, SaveStats};
 use pmoe_tokenizer::Tokenizer;
+pub use probe::{Probe, ProbeMode, Workload};
 use std::{path::Path, time::Instant};
 
 #[derive(Debug, Default)]

@@ -336,6 +336,16 @@ impl Block {
         }
     }
 }
+/// Live draft history is detached during an isolated device trial. Weight
+/// matrices stay resident and the previous block's scratch is reusable.
+#[derive(Default)]
+pub(crate) struct DraftContext {
+    contexts: Vec<VecDeque<Pair>>,
+    pending: Vec<Vec<f32>>,
+    policy: DraftPolicy,
+    pos: usize,
+}
+
 pub struct Draft {
     encoder: Matrix,
     enc_norm: Vec<f32>,
@@ -361,6 +371,16 @@ fn lookup(t: &Matrix, id: u32) -> Result<Vec<f32>> {
     Ok(r)
 }
 impl Draft {
+    pub(crate) fn swap_context(&mut self, other: &mut DraftContext) {
+        use std::mem::swap;
+        other.contexts.resize_with(self.blocks.len(), VecDeque::new);
+        for (block, context) in self.blocks.iter_mut().zip(&mut other.contexts) {
+            swap(&mut block.context, context);
+        }
+        swap(&mut self.pending, &mut other.pending);
+        swap(&mut self.policy, &mut other.policy);
+        swap(&mut self.pos, &mut other.pos);
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let a = Archive::open(path)?;
         ensure!(

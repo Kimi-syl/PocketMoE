@@ -55,6 +55,7 @@ if [[ "${PIPELINE:-false}" == true ]]; then
     unset PMOE_CHECK_ORACLE PMOE_COMPARE_CPU
     cargo test --locked --release -p pmoe-runtime --features metal --test pipeline -- --ignored --nocapture
     cargo test --locked --release -p pmoe-runtime --features metal --lib synthetic_deep_qsa -- --ignored --nocapture
+    cargo test --locked --release -p pmoe-ffi --features metal isolated_probes_preserve_live_turn -- --ignored --nocapture
     exit 0
 fi
 cargo test --locked --release -p pmoe-runtime --features metal --test throughput -- --ignored --nocapture
