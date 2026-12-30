@@ -282,6 +282,7 @@ impl Model {
             let mut ple_job =
                 Some(scope.spawn(move || ple_ref.rows_batch_from_pair(ple_prev, ple_older, ids)));
             let mut pending = PendingNext::None;
+            let mut gpu_carry = pmoe_metal::Carry::default();
             for (i, l) in layers.iter().enumerate() {
                 let metal_start = pmoe_metal::gpu_ns();
                 let start = Instant::now();
@@ -326,7 +327,7 @@ impl Model {
                                 chained && budget.hold == 0,
                             )?;
                             l.ffn_mix.after_attention(
-                                &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                                &mut hs, output, &ys, &inject, &l.moe, next, chained, gpu_carry,
                             )
                         }
                         PendingNext::None => match &l.attn {
@@ -356,6 +357,7 @@ impl Model {
                                         d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
                                     l.ffn_mix.after_attention(
                                         &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                                        gpu_carry,
                                     )
                                 }
                             }
@@ -368,7 +370,7 @@ impl Model {
                                 let (ys, inject, output) =
                                     d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
                                 l.ffn_mix.after_attention(
-                                    &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                                    &mut hs, output, &ys, &inject, &l.moe, next, chained, gpu_carry,
                                 )
                             }
                             Attention::Sparse(a) => {
@@ -381,11 +383,21 @@ impl Model {
                                     chained && budget.hold == 0,
                                 )?;
                                 l.ffn_mix.after_attention(
-                                    &mut hs, output, &ys, &inject, &l.moe, next, chained,
+                                    &mut hs, output, &ys, &inject, &l.moe, next, chained, gpu_carry,
                                 )
                             }
                         },
                     };
+                // A GPU-produced FFN input is quantized into the backend's resident
+                // buffers; a CPU path has nothing reusable on the device.
+                gpu_carry = if pre_logits.is_some() {
+                    pmoe_metal::Carry {
+                        residual: true,
+                        ffn: true,
+                    }
+                } else {
+                    pmoe_metal::Carry::default()
+                };
                 metrics.attention_us = start.elapsed().as_micros() as u64;
                 let expert_start = Instant::now();
                 // Cross-layer chain layer[i].moe into layer[i+1] (except i==0 where PLE runs before layer 1).
@@ -454,6 +466,7 @@ impl Model {
                     next,
                     pre_logits,
                     chain,
+                    gpu_carry,
                     &mut metrics,
                 )?;
                 let mut observed_already = false;
@@ -462,8 +475,13 @@ impl Model {
                         for ((h, y), inj) in hs.iter_mut().zip(&moe_ys).zip(&ffn_injects) {
                             combine(h, y, inj);
                         }
+                        gpu_carry = pmoe_metal::Carry::default();
                     }
                     ChainOutcome::Delta(res) => {
+                        gpu_carry = pmoe_metal::Carry {
+                            residual: true,
+                            ffn: true,
+                        };
                         if let Some(post_hs) = res.post_moe_hs {
                             observe(i, &post_hs);
                             observed_already = true;
@@ -481,6 +499,10 @@ impl Model {
                         };
                     }
                     ChainOutcome::Mixer(res) => {
+                        gpu_carry = pmoe_metal::Carry {
+                            residual: true,
+                            ffn: false,
+                        };
                         hs = res.residual.expect("missing moe_mixer residual");
                         let mut projs = res.projected.into_iter();
                         if i + 1 == layers.len() {

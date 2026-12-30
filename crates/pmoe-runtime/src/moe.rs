@@ -88,6 +88,7 @@ impl Mixer {
         result.projected.into_iter().next()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn after_attention(
         &self,
         hs: &mut [Vec<f32>],
@@ -97,6 +98,7 @@ impl Mixer {
         cur: &Moe,
         next: Option<&Moe>,
         chained: bool,
+        carry: pmoe_metal::Carry,
     ) -> (
         Vec<Vec<f32>>,
         Vec<Vec<f32>>,
@@ -117,7 +119,7 @@ impl Mixer {
                 inputs: &inputs,
                 inject: &gates,
             };
-            if let Ok(result) = gpu.project(&refs, Some(&blend), &routers) {
+            if let Ok(result) = gpu.project_cached(&refs, Some(&blend), &routers, true, carry) {
                 // Publish residuals only when the entire command succeeded.
                 for (dst, src) in hs.iter_mut().zip(result.residual.unwrap()) {
                     *dst = src;
@@ -135,7 +137,9 @@ impl Mixer {
         }
         if let Some(gpu) = mixer {
             let refs: Vec<_> = hs.iter().map(Vec::as_slice).collect();
-            if let Ok(result) = gpu.project(&refs, None, &routers) {
+            if let Ok(result) =
+                gpu.project_cached(&refs, None, &routers, true, pmoe_metal::Carry::default())
+            {
                 let mut scores = result.projected.into_iter();
                 return (
                     result.mixed,
@@ -648,9 +652,16 @@ impl Moe {
         next: Option<&Self>,
         precomputed: Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
         chain: ChainNext<'_>,
+        carry: pmoe_metal::Carry,
         stats: &mut LayerMetrics,
     ) -> Result<ChainOutcome> {
         let b = xs.len();
+        // The cached FFN input is a single-token handoff; verify batches keep
+        // their per-task activation slots while still reusing the residual.
+        let carry = pmoe_metal::Carry {
+            residual: carry.residual && b <= 8,
+            ffn: carry.ffn && b == 1,
+        };
         if b == 1 && matches!(chain, ChainNext::None) {
             let single = precomputed.map(|(mut c, n)| (c.remove(0), n.map(|mut v| v.remove(0))));
             return Ok(ChainOutcome::Plain(vec![
@@ -789,7 +800,7 @@ impl Moe {
                         save_post_hs,
                         replay,
                     } => {
-                        if let Ok(res) = pmoe_metal::moe_and_delta(
+                        if let Ok(res) = pmoe_metal::moe_and_delta_cached(
                             &refs,
                             &tasks,
                             Some(&spec),
@@ -800,6 +811,7 @@ impl Moe {
                             &routers,
                             save_post_hs,
                             replay,
+                            carry,
                         ) {
                             return Ok(ChainOutcome::Delta(res));
                         }
@@ -813,7 +825,7 @@ impl Moe {
                         next_mix,
                         projections,
                     } => {
-                        if let Ok(res) = pmoe_metal::moe_and_mixer(
+                        if let Ok(res) = pmoe_metal::moe_and_mixer_cached(
                             &refs,
                             &tasks,
                             Some(&spec),
@@ -822,6 +834,7 @@ impl Moe {
                             &next_mix,
                             &projections,
                             false,
+                            carry,
                         ) {
                             return Ok(ChainOutcome::Mixer(res));
                         }

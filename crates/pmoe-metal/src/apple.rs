@@ -151,6 +151,8 @@ unsafe extern "C" {
         token_count: usize,
         mixed_out: *mut f32,
         inject_out: *mut f32,
+        cache_ffn: bool,
+        carry: u32,
         time: *mut u64,
     ) -> bool;
     fn pm_gpu_delta_layer(
@@ -165,6 +167,7 @@ unsafe extern "C" {
         inject_out: *mut f32,
         tape: *mut c_void,
         replay_count: u32,
+        carry: u32,
         time: *mut u64,
     ) -> bool;
     fn pm_gpu_moe_delta(
@@ -185,6 +188,7 @@ unsafe extern "C" {
         inject_out: *mut f32,
         tape: *mut c_void,
         replay_count: u32,
+        carry: u32,
         time: *mut u64,
     ) -> bool;
     fn pm_gpu_moe_mixer(
@@ -201,6 +205,7 @@ unsafe extern "C" {
         post_hs_out: *mut f32,
         mixed_out: *mut f32,
         inject_out: *mut f32,
+        carry: u32,
         time: *mut u64,
     ) -> bool;
 }
@@ -530,6 +535,8 @@ pub(super) fn dispatch_mixer(
     xs: &[&[f32]],
     blend: Option<&Blend<'_>>,
     projections: &[Projection<'_>],
+    cache_ffn: bool,
+    carry: Carry,
 ) -> Result<MixResult> {
     let n = xs.len();
     let flatten = |rows: &[&[f32]]| rows.concat();
@@ -589,6 +596,8 @@ pub(super) fn dispatch_mixer(
                 } else {
                     inject.as_mut_ptr()
                 },
+                cache_ffn,
+                carry.bits(),
                 &mut ns,
             )
         },
@@ -647,6 +656,7 @@ pub(super) fn dispatch_delta_layer(
     staged: &mut FloatBuffer,
     projections: &[Projection<'_>],
     mut tape: Option<&mut DeltaTape>,
+    carry: Carry,
 ) -> Result<DeltaLayerResult> {
     let n = xs.len();
     let mut input = xs.concat();
@@ -708,6 +718,7 @@ pub(super) fn dispatch_delta_layer(
                 inject.as_mut_ptr(),
                 record,
                 rows,
+                carry.bits(),
                 &mut ns,
             )
         },
@@ -748,6 +759,7 @@ fn build_moe_raw<'a>(
     xs: &'a [&'a [f32]],
     tasks: &'a [MoeExpertTask<'a>],
     shared: Option<&'a MoeSharedSpec<'a>>,
+    cached_ffn: bool,
 ) -> Result<(
     Vec<Input<'a>>,
     Vec<Input<'a>>,
@@ -755,11 +767,16 @@ fn build_moe_raw<'a>(
     Option<RawMoeShared>,
 )> {
     let routed_kind = tasks[0].gate_kind;
-    let routed_inputs: Vec<_> = xs.iter().map(|x| Input::new(routed_kind, x)).collect();
-    let same_shared = shared.is_some_and(|s| s.gate_kind.block().0 == routed_kind.block().0);
-    let shared_inputs: Vec<_> = match shared {
-        Some(s) if !same_shared => xs.iter().map(|x| Input::new(s.gate_kind, x)).collect(),
-        _ => vec![],
+    let (routed_inputs, shared_inputs) = if cached_ffn {
+        (vec![], vec![])
+    } else {
+        let routed = xs.iter().map(|x| Input::new(routed_kind, x)).collect();
+        let same_shared = shared.is_some_and(|s| s.gate_kind.block().0 == routed_kind.block().0);
+        let shared = match shared {
+            Some(s) if !same_shared => xs.iter().map(|x| Input::new(s.gate_kind, x)).collect(),
+            _ => vec![],
+        };
+        (routed, shared)
     };
     let raw_tasks: Vec<_> = tasks
         .iter()
@@ -805,7 +822,19 @@ fn build_moe_tokens(
     routed_inputs: &[Input<'_>],
     shared_inputs: &[Input<'_>],
     shared: Option<&MoeSharedSpec<'_>>,
+    cached_ffn: bool,
 ) -> Vec<RawMoeTokenIn> {
+    if cached_ffn {
+        return vec![RawMoeTokenIn {
+            routed_q: std::ptr::null(),
+            routed_d: std::ptr::null(),
+            routed_d_bytes: 0,
+            shared_q: std::ptr::null(),
+            shared_d: std::ptr::null(),
+            shared_d_bytes: 0,
+            shared_alpha: shared.map_or(0.0, |s| s.alphas[0]),
+        }];
+    }
     let same_shared = shared.is_some() && shared_inputs.is_empty();
     (0..routed_inputs.len())
         .map(|t| {
@@ -878,11 +907,12 @@ pub(super) fn dispatch_moe_and_delta(
     projections: &[Projection<'_>],
     save_post_hs: bool,
     mut tape: Option<&mut DeltaTape>,
+    carry: Carry,
 ) -> Result<DeltaLayerResult> {
     let n = hs.len();
     let (routed_inputs, shared_inputs, raw_tasks, raw_shared) =
-        build_moe_raw(moe_xs, tasks, shared)?;
-    let raw_tokens = build_moe_tokens(&routed_inputs, &shared_inputs, shared);
+        build_moe_raw(moe_xs, tasks, shared, carry.ffn)?;
+    let raw_tokens = build_moe_tokens(&routed_inputs, &shared_inputs, shared, carry.ffn);
     let inject_flat = ffn_inject.concat();
     let mut input = hs.concat();
     let mut post_hs = if save_post_hs {
@@ -948,6 +978,7 @@ pub(super) fn dispatch_moe_and_delta(
                 inject.as_mut_ptr(),
                 record,
                 rows,
+                carry.bits(),
                 &mut ns,
             )
         },
@@ -981,11 +1012,12 @@ pub(super) fn dispatch_moe_and_mixer(
     next_mix: &Mixer<'_>,
     projections: &[Projection<'_>],
     save_post_hs: bool,
+    carry: Carry,
 ) -> Result<MixResult> {
     let n = hs.len();
     let (routed_inputs, shared_inputs, raw_tasks, raw_shared) =
-        build_moe_raw(moe_xs, tasks, shared)?;
-    let raw_tokens = build_moe_tokens(&routed_inputs, &shared_inputs, shared);
+        build_moe_raw(moe_xs, tasks, shared, carry.ffn)?;
+    let raw_tokens = build_moe_tokens(&routed_inputs, &shared_inputs, shared, carry.ffn);
     let inject_flat = ffn_inject.concat();
     let mut input = hs.concat();
     let mut post_hs = if save_post_hs {
@@ -1037,6 +1069,7 @@ pub(super) fn dispatch_moe_and_mixer(
                 } else {
                     inject.as_mut_ptr()
                 },
+                carry.bits(),
                 &mut ns,
             )
         },

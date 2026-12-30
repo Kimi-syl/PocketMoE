@@ -1455,6 +1455,76 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
             0.999999,
         );
 
+        // 1b) The next layer reuses the quantized FFN input and residual left
+        // resident by the previous chained command. Compare it with a full
+        // CPU upload of the same activations (single-token handoff).
+        if n == 1 {
+            let next_xs: Vec<&[f32]> = chained_delta.ffn_mixed.iter().map(Vec::as_slice).collect();
+            let next_inj: Vec<&[f32]> =
+                chained_delta.ffn_inject.iter().map(Vec::as_slice).collect();
+            let next_hs: Vec<&[f32]> = chained_delta.hs.iter().map(Vec::as_slice).collect();
+            let mut state_cached = FloatBuffer::from_slice(&chained_state)?;
+            let cached = pmoe_metal::moe_and_delta_cached(
+                &next_xs,
+                &tasks,
+                Some(&shared),
+                &next_inj,
+                &next_hs,
+                &delta_layer,
+                pmoe_metal::DeltaUpdate::new(&mut state_cached, &mut staged),
+                &routers,
+                false,
+                None,
+                pmoe_metal::Carry {
+                    residual: true,
+                    ffn: true,
+                },
+            )?;
+            let mut state_plain = FloatBuffer::from_slice(&chained_state)?;
+            let plain = moe_and_delta(
+                &next_xs,
+                &tasks,
+                Some(&shared),
+                &next_inj,
+                &next_hs,
+                &delta_layer,
+                pmoe_metal::DeltaUpdate::new(&mut state_plain, &mut staged),
+                &routers,
+                false,
+                None,
+            )?;
+            for t in 0..n {
+                assert_close(
+                    "resident delta hs",
+                    &plain.hs[t],
+                    &cached.hs[t],
+                    1e-4,
+                    0.999999,
+                );
+                assert_close(
+                    "resident delta ffn",
+                    &plain.ffn_mixed[t],
+                    &cached.ffn_mixed[t],
+                    1e-4,
+                    0.999999,
+                );
+                assert_close(
+                    "resident delta router",
+                    &plain.projected[0][t],
+                    &cached.projected[0][t],
+                    1e-4,
+                    0.999999,
+                );
+            }
+            assert_close(
+                "resident delta state",
+                &state_plain,
+                &state_cached,
+                1e-4,
+                0.999999,
+            );
+        }
+
         // 2) Reference: moe -> residual -> attn_mix.project (QSA)
         let ref_qsa = attn_mix.project(&ref_post_refs, None, &qsa_projs)?;
         let chained_qsa = moe_and_mixer(
@@ -1489,6 +1559,35 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
                     &ref_qsa.projected[p][t],
                     &chained_qsa.projected[p][t],
                     1e-4,
+                    0.999999,
+                );
+            }
+        }
+        if n == 1 {
+            let qsa_hs: Vec<&[f32]> = chained_qsa_hs.iter().map(Vec::as_slice).collect();
+            let carried = attn_mix.project_cached(
+                &qsa_hs,
+                None,
+                &qsa_projs,
+                false,
+                pmoe_metal::Carry {
+                    residual: true,
+                    ffn: false,
+                },
+            )?;
+            assert_close(
+                "resident mixer mixed",
+                &chained_qsa.mixed[0],
+                &carried.mixed[0],
+                1e-5,
+                0.999999,
+            );
+            for p in 0..qsa_projs.len() {
+                assert_close(
+                    &format!("resident mixer proj {p}"),
+                    &chained_qsa.projected[p][0],
+                    &carried.projected[p][0],
+                    1e-5,
                     0.999999,
                 );
             }

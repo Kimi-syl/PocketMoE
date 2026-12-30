@@ -510,6 +510,23 @@ pub fn mixer_with_routers(
     ))
 }
 
+/// Activations already resident in the backend scratch arena from the
+/// immediately preceding successful chained command. `residual` reuses the
+/// 8-stream residual in place; `ffn` reuses its quantized MoE input and is
+/// available for single-token decode. Callers keep passing CPU inputs for
+/// fallback and validation; the backend skips re-uploading them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Carry {
+    pub residual: bool,
+    pub ffn: bool,
+}
+impl Carry {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    pub(crate) fn bits(self) -> u32 {
+        u32::from(self.residual) | (u32::from(self.ffn) << 1)
+    }
+}
+
 /// One 2048-column projection from the mixed representation.
 #[derive(Clone, Copy)]
 pub struct Projection<'a> {
@@ -551,8 +568,20 @@ impl Mixer<'_> {
         blend: Option<&Blend<'_>>,
         projections: &[Projection<'_>],
     ) -> Result<MixResult> {
+        self.project_cached(xs, blend, projections, false, Carry::default())
+    }
+    /// `cache_ffn` keeps the quantized FFN input resident for the next MoE.
+    pub fn project_cached(
+        &self,
+        xs: &[&[f32]],
+        blend: Option<&Blend<'_>>,
+        projections: &[Projection<'_>],
+        cache_ffn: bool,
+        carry: Carry,
+    ) -> Result<MixResult> {
         ensure!(
             can_dispatch()
+                && !carry.ffn
                 && !xs.is_empty()
                 && xs.len() <= 8
                 && xs.iter().all(|x| x.len() == 8192)
@@ -594,10 +623,13 @@ impl Mixer<'_> {
         );
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         {
-            measured(|| apple::dispatch_mixer(self, xs, blend, projections))
+            measured(|| apple::dispatch_mixer(self, xs, blend, projections, cache_ffn, carry))
         }
         #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
-        anyhow::bail!("no Metal device")
+        {
+            let _ = (cache_ffn, carry);
+            anyhow::bail!("no Metal device")
+        }
     }
 }
 
@@ -848,18 +880,30 @@ impl DeltaLayer<'_> {
         projections: &[Projection<'_>],
         replay: Option<&mut DeltaTape>,
     ) -> Result<DeltaLayerResult> {
+        self.run_cached(xs, state, projections, replay, Carry::default())
+    }
+    /// Reuse a residual left resident by the immediately preceding command.
+    pub fn run_cached(
+        &self,
+        xs: &[&[f32]],
+        state: DeltaUpdate<'_>,
+        projections: &[Projection<'_>],
+        replay: Option<&mut DeltaTape>,
+        carry: Carry,
+    ) -> Result<DeltaLayerResult> {
         self.validate(xs, &state, projections)?;
+        ensure!(!carry.ffn, "invalid Metal DeltaLayer carry");
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         {
             state.execute(|live, staged| {
                 measured(|| {
-                    apple::dispatch_delta_layer(self, xs, live, staged, projections, replay)
+                    apple::dispatch_delta_layer(self, xs, live, staged, projections, replay, carry)
                 })
             })
         }
         #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
         {
-            let _ = (xs, state, projections, replay);
+            let _ = (xs, state, projections, replay, carry);
             anyhow::bail!("no Metal device")
         }
     }
@@ -878,6 +922,35 @@ pub fn moe_and_delta(
     projections: &[Projection<'_>],
     save_post_hs: bool,
     replay: Option<&mut DeltaTape>,
+) -> Result<DeltaLayerResult> {
+    moe_and_delta_cached(
+        moe_xs,
+        tasks,
+        shared,
+        ffn_inject,
+        hs,
+        next_delta,
+        state,
+        projections,
+        save_post_hs,
+        replay,
+        Carry::default(),
+    )
+}
+/// Chained MoE + DeltaNet with reusable resident residual / quantized FFN input.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_and_delta_cached(
+    moe_xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    ffn_inject: &[&[f32]],
+    hs: &[&[f32]],
+    next_delta: &DeltaLayer<'_>,
+    state: DeltaUpdate<'_>,
+    projections: &[Projection<'_>],
+    save_post_hs: bool,
+    replay: Option<&mut DeltaTape>,
+    carry: Carry,
 ) -> Result<DeltaLayerResult> {
     validate_moe(moe_xs, tasks, shared)?;
     ensure!(
@@ -903,6 +976,7 @@ pub fn moe_and_delta(
                     projections,
                     save_post_hs,
                     replay,
+                    carry,
                 )
             })
         })
@@ -920,6 +994,7 @@ pub fn moe_and_delta(
             projections,
             save_post_hs,
             replay,
+            carry,
         );
         anyhow::bail!("no Metal device")
     }
@@ -936,6 +1011,31 @@ pub fn moe_and_mixer(
     next_mix: &Mixer<'_>,
     projections: &[Projection<'_>],
     save_post_hs: bool,
+) -> Result<MixResult> {
+    moe_and_mixer_cached(
+        moe_xs,
+        tasks,
+        shared,
+        ffn_inject,
+        hs,
+        next_mix,
+        projections,
+        save_post_hs,
+        Carry::default(),
+    )
+}
+/// Chained MoE + attention-input mixer with a reusable resident residual.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_and_mixer_cached(
+    moe_xs: &[&[f32]],
+    tasks: &[MoeExpertTask<'_>],
+    shared: Option<&MoeSharedSpec<'_>>,
+    ffn_inject: &[&[f32]],
+    hs: &[&[f32]],
+    next_mix: &Mixer<'_>,
+    projections: &[Projection<'_>],
+    save_post_hs: bool,
+    carry: Carry,
 ) -> Result<MixResult> {
     validate_moe(moe_xs, tasks, shared)?;
     ensure!(
@@ -980,6 +1080,7 @@ pub fn moe_and_mixer(
                 next_mix,
                 projections,
                 save_post_hs,
+                carry,
             )
         })
     }
@@ -994,6 +1095,7 @@ pub fn moe_and_mixer(
             next_mix,
             projections,
             save_post_hs,
+            carry,
         );
         anyhow::bail!("no Metal device")
     }
