@@ -546,7 +546,7 @@ impl Draft {
         }
         let accepted_count = verified.len();
         if accepted_count < b {
-            m.rollback_batch(seq, base_pos, accepted_count, b, &self.trace);
+            m.rollback_batch(seq, base_pos, accepted_count, b, &mut self.trace);
         }
         seq.next_greedy = Some(next);
         self.push_features(&features[..accepted_count])?;

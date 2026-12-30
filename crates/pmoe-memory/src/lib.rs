@@ -28,6 +28,58 @@ pub struct Sequence {
     hashes: Vec<[u8; 32]>,
     pub next_greedy: Option<u32>,
 }
+/// Rollback storage for a single speculative pass. Each Delta layer is
+/// visited once. A successful GPU command leaves the old allocation in the
+/// spare, so retaining it costs a swap. CPU fallback updates in place and
+/// saves just that layer. Keeping this separate from Sequence avoids writing
+/// scratch storage to checkpoints and cloning it with agent prefixes.
+#[derive(Default)]
+pub struct RecurrentSnapshot {
+    state: Vec<pmoe_metal::FloatBuffer>,
+    saved: u32,
+}
+impl RecurrentSnapshot {
+    pub fn begin(&mut self, seq: &Sequence) -> Result<()> {
+        if self.state.is_empty() {
+            self.state = seq
+                .state
+                .iter()
+                .map(|s| pmoe_metal::FloatBuffer::zeros(s.len()))
+                .collect::<Result<_>>()?;
+        }
+        self.saved = 0;
+        self.state[30].copy_from_slice(&seq.state[30]);
+        Ok(())
+    }
+    pub fn before_cpu(&mut self, seq: &Sequence, slot: usize) {
+        assert!(slot < 30 && self.saved & (1 << slot) == 0);
+        self.state[slot].copy_from_slice(&seq.state[slot]);
+        self.saved |= 1 << slot;
+    }
+    /// Must immediately follow a committed update, before reusing the spare.
+    pub fn after_gpu(&mut self, seq: &mut Sequence, slot: usize) {
+        assert!(slot < 30 && self.saved & (1 << slot) == 0);
+        let old = seq
+            .spare
+            .as_mut()
+            .expect("committed GPU state needs a spare");
+        std::mem::swap(&mut self.state[slot], old);
+        self.saved |= 1 << slot;
+    }
+    pub fn complete(&self) -> bool {
+        self.saved == (1 << 30) - 1
+    }
+    /// Restores only touched layers, also safe on a partial pass (e.g. I/O failure).
+    pub fn restore(&mut self, seq: &mut Sequence) {
+        for i in 0..=30 {
+            if i == 30 || self.saved & (1 << i) != 0 {
+                std::mem::swap(&mut self.state[i], &mut seq.state[i]);
+            }
+        }
+        self.saved = 0;
+    }
+}
+
 impl Sequence {
     pub fn new(capacity: usize) -> Result<Self> {
         ensure!(
@@ -217,6 +269,40 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_verification_restores_by_swap_and_reuses_buffers() -> Result<()> {
+        let mut seq = Sequence::new(1)?;
+        seq.spare = Some(pmoe_metal::FloatBuffer::zeros(DELTA + CONV)?);
+        let mut snap = RecurrentSnapshot::default();
+        for i in 0..=30 {
+            seq.state[i].fill(i as f32 + 0.25);
+        }
+        for end in [0, 17, 30, 30] {
+            snap.begin(&seq)?;
+            seq.ple().fill(-1.);
+            for slot in 0..end {
+                if slot % 2 == 0 {
+                    let before = seq.state[slot].as_ptr();
+                    let staged = seq.spare.as_mut().unwrap();
+                    staged.fill(-2.);
+                    std::mem::swap(staged, &mut seq.state[slot]);
+                    snap.after_gpu(&mut seq, slot);
+                    assert_eq!(before, snap.state[slot].as_ptr());
+                } else {
+                    // A failed GPU command may have left a dirty spare.
+                    seq.spare.as_mut().unwrap().fill(f32::NAN);
+                    snap.before_cpu(&seq, slot);
+                    seq.state[slot].fill(-3.);
+                }
+            }
+            assert_eq!(snap.complete(), end == 30);
+            snap.restore(&mut seq);
+            for (i, block) in seq.state.iter().enumerate() {
+                assert!(block.iter().all(|&v| v == i as f32 + 0.25));
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn pages_and_prefix() -> Result<()> {
         let mut seq = Sequence::new(MAX_CTX)?;

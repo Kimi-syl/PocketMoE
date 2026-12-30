@@ -23,7 +23,7 @@ use std::{path::Path, time::Instant};
 
 #[derive(Default)]
 pub struct BatchTrace {
-    state: Vec<f32>,
+    state: pmoe_memory::RecurrentSnapshot,
     ple: Vec<Vec<f32>>,
     delta: Vec<Vec<DeltaReplay>>,
 }
@@ -196,7 +196,7 @@ impl Model {
         let base_pos = seq.pos();
         let save = b.saturating_sub(1);
         if let Some(ref mut tr) = trace {
-            seq.snapshot_state(&mut tr.state);
+            tr.state.begin(seq)?;
             if tr.ple.len() < save {
                 tr.ple.resize_with(save, Vec::new);
             }
@@ -235,7 +235,7 @@ impl Model {
             },
             Sparse(QsaInputs),
         }
-        std::thread::scope(|scope| -> Result<()> {
+        let pass = std::thread::scope(|scope| -> Result<()> {
             let mut ple_job =
                 Some(scope.spawn(move || ple_ref.rows_batch_from_pair(ple_prev, ple_older, ids)));
             let mut pending = PendingNext::None;
@@ -295,8 +295,14 @@ impl Model {
                                     trace.as_deref_mut().map(|tr| &mut tr.delta[slot]),
                                 );
                                 if let Some(res) = gpu_res {
+                                    if let Some(tr) = &mut trace {
+                                        tr.state.after_gpu(seq, slot);
+                                    }
                                     res
                                 } else {
+                                    if let Some(tr) = &mut trace {
+                                        tr.state.before_cpu(seq, slot);
+                                    }
                                     let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
                                     let (ys, inject, output) =
                                         d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
@@ -307,6 +313,9 @@ impl Model {
                             }
                             Attention::Delta(d) => {
                                 let slot = i - i / 4;
+                                if let Some(tr) = &mut trace {
+                                    tr.state.before_cpu(seq, slot);
+                                }
                                 let rep = trace.as_deref_mut().map(|tr| &mut tr.delta[slot]);
                                 let (ys, inject, output) =
                                     d.attend(&l.attn_mix, &hs, seq, slot, rep, chained);
@@ -405,6 +414,7 @@ impl Model {
                         hs = res.hs;
                         if let Some(ref mut tr) = trace {
                             let next_slot = (i + 1) - (i + 1) / 4;
+                            tr.state.after_gpu(seq, next_slot);
                             let rep = &mut tr.delta[next_slot];
                             if rep.len() < save {
                                 rep.resize_with(save, DeltaReplay::default);
@@ -469,9 +479,18 @@ impl Model {
                 }
             }
             Ok(())
-        })?;
-
-        seq.commit_tokens(ids)?;
+        })
+        .and_then(|_| seq.commit_tokens(ids));
+        if let Err(err) = pass {
+            if let Some(tr) = &mut trace {
+                let next = seq.next_greedy;
+                seq.rollback(base_pos, base_pos + b);
+                seq.next_greedy = next;
+                tr.state.restore(seq);
+            }
+            return Err(err);
+        }
+        debug_assert!(trace.as_ref().is_none_or(|tr| tr.state.complete()));
         Ok((hs, head_logits))
     }
     /// Restore `seq` bit-exactly to `base_pos + accepted` after a verify batch of size `batch_len`.
@@ -481,11 +500,11 @@ impl Model {
         base_pos: usize,
         accepted: usize,
         batch_len: usize,
-        trace: &BatchTrace,
+        trace: &mut BatchTrace,
     ) {
-        assert!(accepted < batch_len);
+        assert!(accepted < batch_len && trace.state.complete());
         seq.rollback(base_pos + accepted, base_pos + batch_len);
-        seq.restore_state(&trace.state);
+        trace.state.restore(seq);
         for t in 0..accepted {
             self.ple.replay(seq, &trace.ple[t]);
         }
