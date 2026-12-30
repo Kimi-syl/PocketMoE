@@ -99,6 +99,15 @@ struct RawDeltaSpec {
     ffn_mix: RawMixerSpec,
 }
 unsafe extern "C" {
+    fn pm_gpu_pools(
+        keys: *const u8,
+        span: usize,
+        queries: *const f32,
+        counts: *const u32,
+        tokens: usize,
+        output: *mut f32,
+        ns: *mut u64,
+    ) -> bool;
     fn pm_gpu_sparse(
         rows: *const *const u8,
         counts: *const u32,
@@ -276,6 +285,34 @@ fn float_handle(buf: &FloatBuffer) -> Result<*mut c_void> {
     };
     Ok(shared.handle.as_ptr())
 }
+pub(super) fn dispatch_pool_scores(
+    keys: &[[u8; 72]],
+    queries: &[super::PoolQuery],
+    counts: &[u32],
+) -> Result<Vec<[f32; 2]>> {
+    let mut values = vec![[0.; 2]; keys.len() * queries.len()];
+    let mut ns = 0;
+    // SAFETY: caller checked the shapes and bounds. Nested fixed-size
+    // arrays have packed row-major storage. All slices outlive the call.
+    ensure!(
+        unsafe {
+            pm_gpu_pools(
+                keys.as_ptr().cast(),
+                keys.len(),
+                queries.as_ptr().cast(),
+                counts.as_ptr(),
+                queries.len(),
+                values.as_mut_ptr().cast(),
+                &mut ns,
+            )
+        },
+        "Metal indexer failed: {}",
+        command_error()
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    Ok(values)
+}
+
 pub(super) fn dispatch_sparse(batch: &[SparseQuery<'_>]) -> Result<Vec<Vec<f32>>> {
     let mut q = Vec::with_capacity(batch.len() * 4096);
     let mut d = Vec::with_capacity(batch.len() * 128);

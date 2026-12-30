@@ -1,3 +1,4 @@
+mod index;
 use crate::math::*;
 use anyhow::Result;
 use pmoe_format::Archive;
@@ -93,7 +94,7 @@ mod tests {
             })
             .collect();
         let pos = 98299;
-        for i in 0..pos {
+        for i in 0..98304 {
             let row = &data[(i * 197) % 128000..];
             seq.store_at(0, i, &row[..512], &row[512..1024], &row[1024..1152])?;
             if i % 4 == 3 {
@@ -104,10 +105,36 @@ mod tests {
         let [_, _, _, _, iq] = Matrix::group([&qsa.q, &qsa.k, &qsa.v, &qsa.ik, &qsa.iq], &xs);
         for (i, q) in iq.into_iter().enumerate() {
             let at = 2050 + i;
-            let visible = qsa.select_at(Some(q), &mut seq, 0, at)?;
-            let baseline = qsa.select_at(Some(qsa.iq.mv(xs[i])), &mut seq, 0, at)?;
+            let visible = qsa.select_at(Some(q), &mut seq, 0, at, None)?;
+            let baseline = qsa.select_at(Some(qsa.iq.mv(xs[i])), &mut seq, 0, at, None)?;
             assert_eq!(visible, baseline);
             assert_eq!(visible.len(), [2051, 2048, 2049][i]);
+        }
+        // Delay index selection across a pool boundary. Verify identical
+        // causal ordering before and after the first sparse query.
+        for base in [2047, 8190, 98296] {
+            let mut batch = PendingIndex::default();
+            let mut prepared = Vec::new();
+            let mut single = Vec::new();
+            for i in 0..8 {
+                let iq = qsa.iq.mv(&data[256 * i..256 * i + 2048]);
+                single.push(qsa.select_at(Some(iq.clone()), &mut seq, 0, base + i, None)?);
+                let visible = qsa.select_at(Some(iq), &mut seq, 0, base + i, Some(&mut batch))?;
+                prepared.push(PreparedQuery {
+                    q: Vec::new(),
+                    visible,
+                });
+            }
+            batch.apply(&mut seq, 0, base, &mut prepared, false)?;
+            for (idx, (trial, reference)) in prepared.iter().zip(&single).enumerate() {
+                assert_eq!(&trial.visible, reference);
+                assert!(trial.visible.iter().all(|&p| p <= base + idx));
+                let t = base + idx;
+                if t % 4 == 3 {
+                    let row = &data[(t * 197) % 128000..];
+                    seq.store_pool_at(0, t, &row[1152..1280])?;
+                }
+            }
         }
         // Restore the synthetic pool after the boundary check.
         let row = &data[(2051 * 197) % 128000..];
@@ -119,7 +146,7 @@ mod tests {
             let x = &data[i * 256..];
             let query = qsa.iq.mv(&x[..2048]);
             let start = std::time::Instant::now();
-            let ids = qsa.select_at(Some(query), &mut seq, 0, pos)?;
+            let ids = qsa.select_at(Some(query), &mut seq, 0, pos, None)?;
             select_samples.push(start.elapsed().as_micros());
             assert_eq!(ids.len(), 2048);
             let start = std::time::Instant::now();
@@ -132,6 +159,7 @@ mod tests {
                 &mut seq,
                 0,
                 pos,
+                None,
             )?;
             let y = query.cpu(&seq, 0);
             samples.push(start.elapsed().as_micros());
@@ -204,6 +232,7 @@ impl Qsa {
         seq: &mut Sequence,
         slot: usize,
         pos: usize,
+        pending: Option<&mut PendingIndex>,
     ) -> Result<Vec<usize>> {
         let count = pos + 1;
         let pools = count / 4;
@@ -234,32 +263,16 @@ impl Qsa {
         // can run together without changing the order within a head.
         let query: [[f32; 4]; 128] =
             std::array::from_fn(|j| std::array::from_fn(|h| q[128 * h + j]));
-        let scores: Vec<f32> = (0..pools)
+        if let Some(batch) = pending {
+            batch.queries.push(query);
+            batch.counts.push(pools as u32);
+            return Ok(Vec::new());
+        }
+        let scores: Vec<_> = (0..pools)
             .into_par_iter()
-            .map(|p| {
-                let k = seq.index(slot, p * 4 + 3, true);
-                let mut sums = [0f64; 4];
-                for (&v, qs) in k.iter().zip(&query) {
-                    for h in 0..4 {
-                        sums[h] += (v * qs[h]) as f64;
-                    }
-                }
-                sums.into_iter().map(|x| (x as f32).max(0.)).sum::<f32>()
-            })
+            .map(|p| index::score(&seq.index(slot, p * 4 + 3, true), &query))
             .collect();
-        // Attention traverses selected pools in time order. Partition once
-        // with the same stable tie break as top(), then skip the score sort.
-        let mut picked: Vec<_> = (0..pools).collect();
-        picked.select_nth_unstable_by(SELECT_POOLS, |&a, &b| {
-            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
-        });
-        picked.truncate(SELECT_POOLS);
-        picked.sort_unstable();
-        Ok(picked
-            .into_iter()
-            .flat_map(|i| 4 * i..4 * i + 4)
-            .chain((4 * pools..count).rev())
-            .collect())
+        Ok(visible_rows(index::rank(&scores), count))
     }
     fn prepare(
         &self,
@@ -271,6 +284,7 @@ impl Qsa {
         seq: &mut Sequence,
         slot: usize,
         pos: usize,
+        pending: Option<&mut PendingIndex>,
     ) -> Result<PreparedQuery> {
         for h in k.chunks_exact_mut(256) {
             norm(h, &self.kn);
@@ -281,7 +295,7 @@ impl Qsa {
             hadamard(h);
         }
         seq.store_at(slot, pos, &k, &v, ik)?;
-        let visible = self.select_at(iq, seq, slot, pos)?;
+        let visible = self.select_at(iq, seq, slot, pos, pending)?;
         for head in q.chunks_exact_mut(512) {
             let query = &mut head[..256];
             norm(query, &self.qn);
@@ -322,10 +336,28 @@ impl Qsa {
         } = inputs;
         let mut iq = iqs.unwrap_or_default().into_iter();
         let mut prepared = Vec::with_capacity(qs.len());
+        let mut index = (allow_metal
+            && pmoe_metal::can_dispatch()
+            && (base_pos + qs.len()) / POOL >= 4096
+            && qs.len() <= 8)
+            .then(PendingIndex::default);
         for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
-            // Select before publishing the next position so a verification
-            // batch can never read the next token's key or indexer entry.
-            prepared.push(self.prepare(iq.next(), q, k, v, ik, seq, slot, base_pos + i)?);
+            // Record the complete-pool count at each token. Even if later
+            // tokens complete another pool, earlier queries cannot see it.
+            prepared.push(self.prepare(
+                iq.next(),
+                q,
+                k,
+                v,
+                ik,
+                seq,
+                slot,
+                base_pos + i,
+                index.as_mut(),
+            )?);
+        }
+        if let Some(batch) = index {
+            batch.apply(seq, slot, base_pos, &mut prepared, true)?;
         }
         let mut ys = Vec::with_capacity(prepared.len());
         for queries in prepared.chunks(4) {
@@ -376,6 +408,43 @@ impl Qsa {
                 iqs: None,
             }
         }
+    }
+}
+
+fn visible_rows(picked: Vec<usize>, count: usize) -> Vec<usize> {
+    picked
+        .into_iter()
+        .flat_map(|i| 4 * i..4 * i + 4)
+        .chain((4 * (count / 4)..count).rev())
+        .collect()
+}
+
+#[derive(Default)]
+struct PendingIndex {
+    queries: Vec<pmoe_metal::PoolQuery>,
+    counts: Vec<u32>,
+}
+impl PendingIndex {
+    fn apply(
+        self,
+        seq: &mut Sequence,
+        slot: usize,
+        base: usize,
+        prepared: &mut [PreparedQuery],
+        gpu: bool,
+    ) -> Result<()> {
+        let Some(&last) = self.counts.last() else {
+            return Ok(());
+        };
+        let offset = prepared.len() - self.queries.len();
+        let keys = seq.packed_pools(slot, last as usize)?;
+        let ranked = index::select(keys, &self.queries, &self.counts, gpu);
+        for (i, picked) in ranked.into_iter().enumerate() {
+            let count = base + offset + i + 1;
+            debug_assert_eq!(count / 4, self.counts[i] as usize);
+            prepared[offset + i].visible = visible_rows(picked, count);
+        }
+        Ok(())
     }
 }
 

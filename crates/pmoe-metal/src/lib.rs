@@ -261,6 +261,31 @@ pub fn supported(k: Kind) -> bool {
             | Kind::IQ2S
     )
 }
+/// Transposed 128-wide query for the four Qwen4 indexer heads.
+pub type PoolQuery = [[f32; 4]; 128];
+/// Return provisional scores and sums of absolute products. The caller
+/// resolves near-cutoff candidates with the ordered CPU calculation. Outputs
+/// are token-major on the largest span, with zeroes beyond each causal limit.
+pub fn pool_scores(
+    keys: &[[u8; 72]],
+    queries: &[PoolQuery],
+    counts: &[u32],
+) -> Result<Vec<[f32; 2]>> {
+    ensure!(
+        can_dispatch()
+            && (1..=24576).contains(&keys.len())
+            && (1..=8).contains(&queries.len())
+            && counts.len() == queries.len()
+            && counts.iter().all(|&n| n > 0 && n as usize <= keys.len()),
+        "invalid indexer batch"
+    );
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        measured(|| apple::dispatch_pool_scores(keys, queries, counts))
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    anyhow::bail!("no Metal device")
+}
 /// One token's 16 normalized query heads and ordered visible KV rows.
 /// A row contains two Q4_0 key heads followed by two Q4_0 value heads.
 pub struct SparseQuery<'a> {

@@ -92,7 +92,7 @@ id<MTLComputePipelineState> psoIQ2XXS_1, psoIQ2XXS_n;
 id<MTLComputePipelineState> psoIQ2XS_1, psoIQ2XS_n;
 id<MTLComputePipelineState> psoIQ2S_1, psoIQ2S_n;
 id<MTLComputePipelineState> psoRouted;
-id<MTLComputePipelineState> psoSparseScores, psoSparseValues, psoSparseMerge;
+id<MTLComputePipelineState> psoPools, psoSparseScores, psoSparseValues, psoSparseMerge;
 id<MTLComputePipelineState> psoSwiGlu, psoReduce, psoQuant, psoResidual, psoResidualSave;
 id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine, psoMixCombineQuant;
 id<MTLComputePipelineState> psoDeltaConv, psoDeltaRecur, psoDeltaGate;
@@ -273,6 +273,7 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoDeltaConv = makePso(lib, @"pmoe_delta_conv_norm");
         psoDeltaRecur = makePso(lib, @"pmoe_delta_recur");
         psoDeltaGate = makePso(lib, @"pmoe_delta_norm_gate");
+        psoPools = makePso(lib, @"pmoe_pool_scores");
         psoSparseScores = makePso(lib, @"pmoe_sparse_scores");
         psoSparseValues = makePso(lib, @"pmoe_sparse_values");
         psoSparseMerge = makePso(lib, @"pmoe_sparse_merge");
@@ -1329,6 +1330,43 @@ extern "C" bool pm_gpu_sparse(const uint8_t *const *rows, const uint32_t *counts
         [e endEncoding];
         if (!finish(command, "sparse Q4 attention", ns)) return false;
         std::memcpy(result, mixIn.contents, heads * 256 * sizeof(float));
+        return true;
+    }
+}
+
+// A contiguous pool cache avoids walking 2,880-byte strides on every scan.
+// Input keys and temporary score bounds share the 8 MiB projection arena.
+extern "C" bool pm_gpu_pools(const uint8_t *keys, size_t span, const float *queries,
+                            const uint32_t *counts, size_t tokens, float *result, uint64_t *ns) {
+    @autoreleasepool {
+        lastError[0] = 0;
+        std::lock_guard<std::mutex> guard(lock);
+        if (!psoPools || !keys || !queries || !counts || !result || !ns ||
+            !tokens || tokens > 8 || !span || span > 24576) return false;
+        struct { uint32_t count[8], span; } p = {};
+        p.span = uint32_t(span);
+        for (size_t t=0; t<tokens; ++t) {
+            if (!counts[t] || counts[t] > span) return false;
+            p.count[t] = counts[t];
+        }
+        const size_t offset = align256(span * 72);
+        const size_t bytes = tokens * span * 2 * sizeof(float);
+        if (offset + bytes > output.length || tokens * 2048 > activation.length) return false;
+        std::memcpy(output.contents, keys, span * 72);
+        std::memcpy(activation.contents, queries, tokens * 2048);
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [command computeCommandEncoder];
+        if (!e) return false;
+        [e setComputePipelineState:psoPools];
+        [e setBuffer:output offset:0 atIndex:0];
+        [e setBuffer:activation offset:0 atIndex:1];
+        [e setBuffer:output offset:offset atIndex:2];
+        [e setBytes:&p length:sizeof(p) atIndex:3];
+        [e dispatchThreads:MTLSizeMake(span * 32, tokens, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e endEncoding];
+        if (!finish(command, "Q4 pool indexer", ns)) return false;
+        std::memcpy(result, static_cast<uint8_t *>(output.contents) + offset, bytes);
         return true;
     }
 }

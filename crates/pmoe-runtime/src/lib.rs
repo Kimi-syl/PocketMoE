@@ -318,8 +318,13 @@ impl Model {
                             let Attention::Sparse(a) = &l.attn else {
                                 unreachable!("QSA pending state on Delta layer");
                             };
-                            let (ys, inject, output) =
-                                a.attend_precomputed(inputs, seq, i / 4, base_pos, chained)?;
+                            let (ys, inject, output) = a.attend_precomputed(
+                                inputs,
+                                seq,
+                                i / 4,
+                                base_pos,
+                                chained && budget.hold == 0,
+                            )?;
                             l.ffn_mix.after_attention(
                                 &mut hs, output, &ys, &inject, &l.moe, next, chained,
                             )
@@ -368,8 +373,13 @@ impl Model {
                             }
                             Attention::Sparse(a) => {
                                 let inputs = a.inputs(&l.attn_mix, &hs, base_pos, chained);
-                                let (ys, inject, output) =
-                                    a.attend_precomputed(inputs, seq, i / 4, base_pos, chained)?;
+                                let (ys, inject, output) = a.attend_precomputed(
+                                    inputs,
+                                    seq,
+                                    i / 4,
+                                    base_pos,
+                                    chained && budget.hold == 0,
+                                )?;
                                 l.ffn_mix.after_attention(
                                     &mut hs, output, &ys, &inject, &l.moe, next, chained,
                                 )

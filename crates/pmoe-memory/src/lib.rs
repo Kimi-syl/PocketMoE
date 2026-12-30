@@ -20,6 +20,10 @@ pub struct Sequence {
     capacity: usize,
     tokens: Vec<u32>,
     pages: Vec<Arc<Vec<u8>>>,
+    // Pool keys are 2,880 bytes apart in the checkpoint-compatible pages.
+    // Materialize a dense prefix lazily for the sparse index scan. At most
+    // 16.875 MiB at 98,304 tokens across ten layers, never serialized.
+    pools: [Vec<[u8; INDEX]>; 10],
     dirty: Vec<bool>,
     // Thirty live Delta states, then PLE. Checkpoints always use this order.
     state: Vec<pmoe_metal::FloatBuffer>,
@@ -90,6 +94,7 @@ impl Sequence {
             capacity,
             tokens: vec![],
             pages: vec![],
+            pools: std::array::from_fn(|_| Vec::new()),
             dirty: vec![],
             state: (0..30)
                 .map(|_| pmoe_metal::FloatBuffer::zeros(DELTA + CONV))
@@ -123,6 +128,7 @@ impl Sequence {
     }
     pub fn reset(&mut self) {
         self.pages.clear();
+        self.release_pool_cache();
         self.dirty.clear();
         self.hashes.clear();
         self.next_greedy = None;
@@ -132,7 +138,13 @@ impl Sequence {
         }
     }
     pub fn allocated(&self) -> usize {
-        (STATE + self.spare.as_ref().map_or(0, |s| s.len())) * 4 + self.pages.len() * PAGE
+        (STATE + self.spare.as_ref().map_or(0, |s| s.len())) * 4
+            + self.pages.len() * PAGE
+            + self
+                .pools
+                .iter()
+                .map(|v| v.capacity() * INDEX)
+                .sum::<usize>()
     }
     pub fn commit_token(&mut self, id: u32) -> Result<()> {
         ensure!(
@@ -177,6 +189,9 @@ impl Sequence {
         self.next_greedy = None;
         let keep_pages = new_pos.div_ceil(PAGE_TOKENS);
         self.pages.truncate(keep_pages);
+        for rows in &mut self.pools {
+            rows.truncate(new_pos / 4);
+        }
         self.dirty.truncate(keep_pages);
         self.hashes.truncate(keep_pages);
         if keep_pages > 0 {
@@ -249,7 +264,43 @@ impl Sequence {
         let o = Self::offset(layer, pos) + 4 * HEAD + INDEX;
         ensure!(page < self.pages.len(), "no raw keys");
         self.dirty[page] = true;
-        encode_q4(x, &mut Arc::make_mut(&mut self.pages[page])[o..o + INDEX])
+        let dst = &mut Arc::make_mut(&mut self.pages[page])[o..o + INDEX];
+        encode_q4(x, dst)?;
+        if let Some(existing) = self.pools[layer].get_mut(pos / 4) {
+            existing.copy_from_slice(dst);
+        }
+        Ok(())
+    }
+    pub fn release_pool_cache(&mut self) {
+        self.pools = std::array::from_fn(|_| Vec::new());
+    }
+    /// Only complete pools are eligible. Call after storing all new rows for
+    /// this layer. The caller supplies its causal prefix for each query.
+    pub fn packed_pools(&mut self, layer: usize, count: usize) -> Result<&[[u8; INDEX]]> {
+        ensure!(
+            layer < 10
+                && count <= self.capacity / 4
+                && count <= self.pages.len() * (PAGE_TOKENS / 4),
+            "invalid pooled key prefix"
+        );
+        let rows = &mut self.pools[layer];
+        if rows.len() < count {
+            // Avoid overallocating a full power of two on the last growth.
+            let size = (rows.len() * 2).max(count).min(self.capacity / 4);
+            if rows.capacity() < count {
+                rows.reserve_exact(size - rows.len());
+            }
+            for i in rows.len()..count {
+                let t = i * 4 + 3;
+                let o = Self::offset(layer, t) + 4 * HEAD + INDEX;
+                rows.push(
+                    self.pages[t / PAGE_TOKENS][o..o + INDEX]
+                        .try_into()
+                        .unwrap(),
+                );
+            }
+        }
+        Ok(&rows[..count])
     }
     fn row(&self, layer: usize, t: usize) -> &[u8] {
         assert!(t / PAGE_TOKENS < self.pages.len());
@@ -323,6 +374,39 @@ mod tests {
         assert_eq!(seq.lcp(&[0, 1, 2, 8]), 3);
         assert_eq!(seq.append_suffix(&[0, 1, 2, 8]), None);
         assert_eq!(MAX_CTX / PAGE_TOKENS * PAGE, 675 << 20);
+        Ok(())
+    }
+    #[test]
+    fn packed_pool_prefix_tracks_rewrites_and_rewind() -> Result<()> {
+        let mut seq = Sequence::new(128)?;
+        let row = |v: f32| [v; 128];
+        for t in 0..72 {
+            seq.store_at(2, t, &[0.; 512], &[0.; 512], &row(0.))?;
+            if t % 4 == 3 {
+                seq.store_pool_at(2, t, &row(t as f32))?;
+            }
+            seq.commit_token(7)?;
+        }
+        let before = seq.allocated();
+        let original = seq.packed_pools(2, 18)?.to_vec();
+        assert!(seq.allocated() > before);
+        seq.store_pool_at(2, 67, &row(-3.))?;
+        let expected = seq.index(2, 67, true);
+        let mut decoded = [0.; 128];
+        Kind::Q4_0.decode(&seq.packed_pools(2, 18)?[16], &mut decoded)?;
+        assert_eq!(decoded, expected);
+        assert_ne!(seq.packed_pools(2, 18)?[16], original[16]);
+        seq.rollback(66, 72);
+        assert_eq!(seq.packed_pools(2, 16)?, &original[..16]);
+        assert_eq!(seq.pools[2].len(), 16);
+        seq.store_pool_at(2, 67, &row(67.))?;
+        assert_eq!(seq.packed_pools(2, 17)?, &original[..17]);
+        seq.release_pool_cache();
+        assert_eq!(seq.allocated(), before);
+        assert_eq!(seq.packed_pools(2, 17)?, &original[..17]);
+        assert!(seq.packed_pools(2, 33).is_err());
+        seq.reset();
+        assert!(seq.packed_pools(2, 1).is_err());
         Ok(())
     }
     #[test]

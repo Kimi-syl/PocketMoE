@@ -102,6 +102,7 @@ impl Drop for Trial<'_> {
             s.history = self.history.take();
         } else {
             s.set_prompt_lookup(self.history.is_some());
+            s.seq.release_pool_cache();
         }
         s.epoch = self.epoch;
         s.saved = self.saved;

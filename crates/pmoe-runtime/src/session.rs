@@ -101,6 +101,7 @@ impl Session {
             m.budget.poll(&mut m.ring, super::budget::available());
         }
         if std::mem::take(&mut m.budget.discard_scratch) {
+            self.seq.release_pool_cache();
             self.prompt_state = PromptState::default();
             self.set_prompt_lookup(self.history.is_some());
             if let Some(d) = &mut self.draft {

@@ -1601,3 +1601,41 @@ kernel void pmoe_sparse_merge(
     dst[lane] = low / mass;
     dst[32 + lane] = high / mass;
 }
+
+// One SIMD group covers all 128 components and all four query heads.
+// Return an error scale as well as a score for exact cutoff refinement.
+struct PoolParams { uint count[8], span; };
+kernel void pmoe_pool_scores(
+    device const uchar *keys [[buffer(0)]],
+    device const float4 *queries [[buffer(1)]],
+    device float2 *out [[buffer(2)]],
+    constant PoolParams &p [[buffer(3)]],
+    uint2 tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint pool = tid.x / 32, t = tid.y, lane = uint(simdLane);
+    uint dst = t * p.span + pool;
+    if (pool >= p.count[t]) {
+        if (lane == 0) out[dst] = float2(0);
+        return;
+    }
+    float4 sum = 0, mag = 0;
+    device const uchar *row = keys + pool * 72;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        device const uchar *b = row + 18 * i;
+        uint bits = word16(b);
+        // Metal half arithmetic may flush subnormals on mobile devices.
+        float scale = ((bits & 0x7c00u) == 0)
+            ? float(bits & 1023u) * ((bits & 0x8000u) ? -0x1p-24f : 0x1p-24f)
+            : scale16(b);
+        int code = int((b[2 + (lane & 15u)] >> (lane >> 4u) * 4u) & 15u) - 8;
+        float4 term = queries[t * 128 + 32 * i + lane] * (float(code) * scale);
+        sum += term;
+        mag += fabs(term);
+    }
+    sum = max(simd_sum(sum), float4(0));
+    mag = simd_sum(mag);
+    if (lane == 0) out[dst] = float2((sum.x + sum.y) + (sum.z + sum.w),
+                                     (mag.x + mag.y) + (mag.z + mag.w));
+}
