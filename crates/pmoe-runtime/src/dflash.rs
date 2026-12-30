@@ -128,10 +128,12 @@ struct DecodeTiming {
     draft_us: f64,
     draft_samples: u32,
     direct_left: u32,
+    direct_samples: u32,
+    penalties: u8,
 }
 impl DecodeTiming {
     fn direct(&self) -> bool {
-        self.direct_us == 0. || self.direct_left > 0
+        self.direct_samples < 2 || self.direct_left > 0
     }
     fn record(&mut self, speculative: bool, elapsed: f64, emitted: usize) {
         let per_token = elapsed.max(1.) / emitted as f64;
@@ -142,20 +144,35 @@ impl DecodeTiming {
         };
         *avg = if *avg == 0. {
             per_token
+        } else if !speculative && self.direct_samples == 1 {
+            // Don't let a cold first decode hide the cost of poor drafts.
+            avg.min(per_token)
         } else {
             0.75 * *avg + 0.25 * per_token
         };
         if !speculative {
+            self.direct_samples = self.direct_samples.saturating_add(1);
             self.direct_left = self.direct_left.saturating_sub(1);
             return;
         }
-        self.draft_samples += 1;
-        if self.draft_samples >= 3 && self.draft_us > self.direct_us * 1.05 {
-            self.direct_left = 24;
+        self.draft_samples = self.draft_samples.saturating_add(1);
+        let ratio = self.draft_us / self.direct_us;
+        let failed_probe = emitted == 1 && ratio >= 1.75;
+        if failed_probe
+            || (self.draft_samples >= 2 && ratio >= 1.25)
+            || (self.draft_samples >= 3 && ratio > 1.05)
+        {
+            // Limit repeated regressions on high entropy text. Exact history
+            // matches can still be verified immediately during this interval.
+            self.direct_left = 24 << self.penalties;
+            self.penalties = (self.penalties + 1).min(2);
             self.draft_us = 0.;
             self.draft_samples = 0;
-        } else if self.draft_samples.is_multiple_of(16) {
-            self.direct_left = 1;
+        } else if self.draft_samples >= 3 {
+            self.penalties = 0;
+            if self.draft_samples.is_multiple_of(16) {
+                self.direct_left = 1;
+            }
         }
     }
 }
@@ -712,8 +729,10 @@ mod tests {
     fn timing_cools_down_and_rechecks() {
         let mut t = DecodeTiming::default();
         assert!(t.direct());
+        t.record(false, 500., 1);
+        assert!(t.direct());
         t.record(false, 100., 1);
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(!t.direct());
             t.record(true, 300., 2);
         }
@@ -726,6 +745,27 @@ mod tests {
             t.record(true, 200., 3);
         }
         assert!(t.direct());
+    }
+    #[test]
+    fn expensive_rejections_back_off_but_fast_rounds_recover() {
+        let mut t = DecodeTiming::default();
+        for _ in 0..2 {
+            t.record(false, 100., 1);
+        }
+        for pause in [24, 48, 96, 96] {
+            assert!(!t.direct());
+            t.record(true, 180., 1);
+            for _ in 0..pause {
+                assert!(t.direct());
+                t.record(false, 100., 1);
+            }
+        }
+        assert!(!t.direct());
+        for _ in 0..3 {
+            t.record(true, 200., 3);
+        }
+        assert_eq!(t.penalties, 0);
+        assert!(!t.direct());
     }
     #[test]
     fn policy_tracks_reuse_and_limits() {

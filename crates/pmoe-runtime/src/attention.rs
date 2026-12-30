@@ -30,7 +30,7 @@ mod tests {
                 visible: vec![],
             })
             .collect();
-        for n in [1, 4] {
+        for n in [1, 2, 3, 4] {
             for keys in [128, 256, 512, 1024, 2048] {
                 for (t, q) in all.iter_mut().enumerate() {
                     q.visible = (0..keys + t).map(|i| i / 4 * 7 + i % 4).collect();
@@ -247,7 +247,13 @@ impl Qsa {
                 sums.into_iter().map(|x| (x as f32).max(0.)).sum::<f32>()
             })
             .collect();
-        let mut picked = top(&scores, SELECT_POOLS);
+        // Attention traverses selected pools in time order. Partition once
+        // with the same stable tie break as top(), then skip the score sort.
+        let mut picked: Vec<_> = (0..pools).collect();
+        picked.select_nth_unstable_by(SELECT_POOLS, |&a, &b| {
+            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
+        });
+        picked.truncate(SELECT_POOLS);
         picked.sort_unstable();
         Ok(picked
             .into_iter()
@@ -325,7 +331,9 @@ impl Qsa {
         for queries in prepared.chunks(4) {
             if allow_metal
                 && pmoe_metal::can_dispatch()
-                && queries[0].visible.len() >= 1024
+                // Gather and command submission dominate one 2K-row query.
+                // Amortize them over at least two full sparse windows.
+                && queries.iter().map(|q| q.visible.len()).sum::<usize>() >= 4096
                 && let Ok(result) = PreparedQuery::gpu(queries, seq, slot)
             {
                 ys.extend(result);
