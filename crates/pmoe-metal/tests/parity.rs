@@ -96,7 +96,7 @@ fn projections_on_real_gpu() -> Result<()> {
         Kind::IQ2S,
     ] {
         let n = 2048;
-        let rows = 131; // exercise non-multiple-of-4 row count with 4-row SIMD kernels
+        let rows = 515; // exercise non-multiple-of-4 row count and the direct 4-row SIMD kernels
         let stride = k.bytes(n)?;
         let mut buffer = Buffer::new(stride * rows + 4096)?;
         fill_quant(&mut buffer[4096..], k, &mut byte);
@@ -147,7 +147,38 @@ fn projections_on_real_gpu() -> Result<()> {
                 );
             }
         }
-        for count in [1, 2, 3, 7, 16] {
+        if matches!(k, Kind::Q4K | Kind::Q5K) {
+            // The ABI permits 4-byte-aligned tensor slices. Validate the
+            // odd row tail, and compare batched accumulation to direct GEMV.
+            let mut shifted = Buffer::new(4 + stride * rows)?;
+            shifted[4..].copy_from_slice(&buffer[4096..]);
+            let odd: Vec<_> = xs[..4]
+                .iter()
+                .map(|x| Job {
+                    buffer: &shifted,
+                    offset: 4,
+                    kind: k,
+                    rows,
+                    x,
+                })
+                .collect();
+            let single: Vec<_> = odd
+                .iter()
+                .map(|j| batch(std::slice::from_ref(j)).map(|mut a| a.remove(0)))
+                .collect::<Result<_>>()?;
+            for n in [2, 3, 4] {
+                let grouped = batch(&odd[..n])?;
+                for (a, b) in single.iter().zip(&grouped) {
+                    let changed = a
+                        .iter()
+                        .zip(b)
+                        .filter(|(x, y)| x.to_bits() != y.to_bits())
+                        .count();
+                    assert_eq!(changed, 0, "{k:?} grouped vs direct n={n}");
+                }
+            }
+        }
+        for count in [1, 2, 3, 4, 7, 16] {
             for (job_idx, (output, exp)) in batch(&jobs[..count])?
                 .into_iter()
                 .zip(&expected)

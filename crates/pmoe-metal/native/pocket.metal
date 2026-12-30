@@ -405,14 +405,12 @@ kernel void pmoe_q8_0_1(
 }
 
 // 2 rows per simdgroup multi-token Q8_0: caches token activations in short4 registers.
-kernel void pmoe_q8_0_n(
-    device const uchar *weights [[buffer(0)]],
-    device const char *activation [[buffer(1)]],
-    device const float *scales [[buffer(2)]],
-    device float *out [[buffer(3)]],
-    constant Params &p [[buffer(5)]],
-    uint tid [[thread_position_in_grid]],
-    ushort simdLane [[thread_index_in_simdgroup]])
+// Runtime indexing of thread-local activation arrays can spill them to
+// thread memory. Select the fixed batch width outside the weight loop.
+template<uint N>
+inline void q8_group(device const uchar *weights, device const char *activation,
+                     device const float *scales, device float *out, constant Params &p,
+                     uint tid, ushort simdLane)
 {
     uint row0 = (tid / 32) * 2;
     uint lane = uint(simdLane);
@@ -426,9 +424,10 @@ kernel void pmoe_q8_0_n(
     uint q_off = (lane & 3) * 8;
     for (uint i = b_off; i < blocks; i += 8) {
         short4 x0[4], x1[4];
-        float4 sc = (p.tokens == 1) ? float4(scales[i]) : read4_d(scales + i, p);
+        float4 sc = (N == 1) ? float4(scales[i]) : read4_d(scales + i, p);
         device const char *xbase = activation + 32 * i + q_off;
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             device const char4 *xv = (device const char4 *)(xbase + t * p.qStep);
             x0[t] = short4(xv[0]);
             x1[t] = short4(xv[1]);
@@ -437,7 +436,8 @@ kernel void pmoe_q8_0_n(
         short4 w0 = load_short4_u(b0 + 2 + q_off);
         short4 w1 = load_short4_u(b0 + 6 + q_off);
         float4 s0 = scale16(b0) * sc;
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             total0[t] = fma(s0[t], float(dot_short4x2(w0, w1, x0[t], x1[t])), total0[t]);
         }
         if (has1) {
@@ -445,7 +445,8 @@ kernel void pmoe_q8_0_n(
             w0 = load_short4_u(b1 + 2 + q_off);
             w1 = load_short4_u(b1 + 6 + q_off);
             float4 s1 = scale16(b1) * sc;
-            for (uint t = 0; t < p.tokens; ++t) {
+            #pragma unroll
+            for (uint t = 0; t < N; ++t) {
                 total1[t] = fma(s1[t], float(dot_short4x2(w0, w1, x0[t], x1[t])), total1[t]);
             }
         }
@@ -453,10 +454,27 @@ kernel void pmoe_q8_0_n(
     total0 = simd_sum(total0);
     if (has1) total1 = simd_sum(total1);
     if (lane == 0) {
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             out[t * p.oStep + row0] = total0[t];
             if (has1) out[t * p.oStep + row0 + 1] = total1[t];
         }
+    }
+}
+
+kernel void pmoe_q8_0_n(
+    device const uchar *weights [[buffer(0)]],
+    device const char *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    switch (p.tokens) {
+        case 2: q8_group<2>(weights, activation, scales, out, p, tid, simdLane); break;
+        case 3: q8_group<3>(weights, activation, scales, out, p, tid, simdLane); break;
+        case 4: q8_group<4>(weights, activation, scales, out, p, tid, simdLane); break;
     }
 }
 
@@ -475,14 +493,14 @@ inline void k_lane(device const uchar *b, uint lane, thread short4 &w0, thread s
     uint ext = (su[2] >> sh) & 0xFFu;
     scale = int(g < 4 ? lo & 63u : (ext & 15u) | ((lo >> 6) << 4));
     bias = int(g < 4 ? hi & 63u : (ext >> 4) | ((hi >> 6) << 4));
-    uint2 vq = *(device const uint2 *)(b + (five ? 48 : 16) + 32 * (g >> 1) + col);
+    uint2 vq = uint2(*(device const packed_uint2 *)(b + (five ? 48 : 16) + 32 * (g >> 1) + col));
     uint shift = 4u * (g & 1u);
     uint q0 = (vq.x >> shift) & 0x0F0F0F0Fu;
     uint q1 = (vq.y >> shift) & 0x0F0F0F0Fu;
     w0 = short4(as_type<uchar4>(q0));
     w1 = short4(as_type<uchar4>(q1));
     if (five) {
-        uint2 hq = *(device const uint2 *)(b + 16 + col);
+        uint2 hq = uint2(*(device const packed_uint2 *)(b + 16 + col));
         uint h0 = ((hq.x >> g) & 0x01010101u) << 4;
         uint h1 = ((hq.y >> g) & 0x01010101u) << 4;
         w0 |= short4(as_type<uchar4>(h0));
@@ -548,8 +566,8 @@ inline void k_single(device const uchar *weights, device const char *activation,
     }
 }
 
-template<bool five>
-inline void k_group(device const uchar *weights, device const char *activation,
+template<bool five, uint N>
+inline void k_tile(device const uchar *weights, device const char *activation,
                     device const float *scales, device float *out, constant Params &p,
                     uint tid, uint lane) {
     uint row0 = (tid >> 5) * 2;
@@ -562,41 +580,59 @@ inline void k_group(device const uchar *weights, device const char *activation,
     for (uint i = 0; i < blocks; ++i) {
         short4 x0[4], x1[4];
         int4 sx = 0;
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             device const char4 *x = (device const char4 *)(activation + t * p.qStep + i * 256 + 8 * lane);
             x0[t] = short4(x[0]);
             x1[t] = short4(x[1]);
             sx[t] = sum8(x0[t], x1[t]);
         }
-        float4 sc = (p.tokens == 1) ? float4(scales[i]) : read4_d(scales + i, p);
+        float4 sc = (N == 1) ? float4(scales[i]) : read4_d(scales + i, p);
         device const uchar *b0 = base0 + i * (five ? 176 : 144);
         short4 w0, w1;
         int scale, bias;
         k_lane<five>(b0, lane, w0, w1, scale, bias);
         int4 a0 = 0;
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             a0[t] = dot_short4x2(w0, w1, x0[t], x1[t]) * scale;
         }
         float2 dm0 = float2(*(device const half2 *)b0);
-        total0 += fma(dm0.x * sc, float4(a0), -(dm0.y * sc) * float4(sx * bias));
+        // Preserve k_row_lane's nested FMAs. Adding the block to the running
+        // sum separately changes logits when the same token is verified.
+        total0 = fma(dm0.x * sc, float4(a0), fma(-(dm0.y * sc), float4(sx * bias), total0));
         if (has1) {
             device const uchar *b1 = base1 + i * (five ? 176 : 144);
             k_lane<five>(b1, lane, w0, w1, scale, bias);
             int4 a1 = 0;
-            for (uint t = 0; t < p.tokens; ++t) {
+            #pragma unroll
+            for (uint t = 0; t < N; ++t) {
                 a1[t] = dot_short4x2(w0, w1, x0[t], x1[t]) * scale;
             }
             float2 dm1 = float2(*(device const half2 *)b1);
-            total1 += fma(dm1.x * sc, float4(a1), -(dm1.y * sc) * float4(sx * bias));
+            total1 = fma(dm1.x * sc, float4(a1), fma(-(dm1.y * sc), float4(sx * bias), total1));
         }
     }
     total0 = simd_sum(total0);
     if (has1) total1 = simd_sum(total1);
     if (lane == 0) {
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             out[t * p.oStep + row0] = total0[t];
             if (has1) out[t * p.oStep + row0 + 1] = total1[t];
         }
+    }
+}
+
+template<bool five>
+inline void k_group(device const uchar *weights, device const char *activation,
+                    device const float *scales, device float *out, constant Params &p,
+                    uint tid, uint lane) {
+    switch (p.tokens) {
+        case 1: k_tile<five,1>(weights, activation, scales, out, p, tid, lane); break;
+        case 2: k_tile<five,2>(weights, activation, scales, out, p, tid, lane); break;
+        case 3: k_tile<five,3>(weights, activation, scales, out, p, tid, lane); break;
+        case 4: k_tile<five,4>(weights, activation, scales, out, p, tid, lane); break;
     }
 }
 
@@ -786,10 +822,10 @@ inline void iq_single(device const uchar *weights, device const char *activation
     }
 }
 
-template<uint KIND>
+template<uint KIND, uint N>
 inline float4 iq_row_n(device const uchar *b, device const char *table, uint lane,
                        thread const short4 *x0, thread const short4 *x1,
-                       int4 sx, float4 sc, uint tokens) {
+                       int4 sx, float4 sc) {
     if (KIND == 29) {
         uint high = uint(b[32 + (lane >> 1)]) >> (4 * (lane & 1));
         uint code = 1792 + (high & 7) * 256 + uint(b[lane]);
@@ -798,7 +834,8 @@ inline float4 iq_row_n(device const uchar *b, device const char *table, uint lan
         device const char4 *tv = (device const char4 *)(table + code * 8);
         short4 t0 = short4(tv[0]), t1 = short4(tv[1]);
         int4 z = 0;
-        for (uint t = 0; t < tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             z[t] = ((dot_short4x2(t0, t1, x0[t], x1[t]) << 3) + delta * sx[t]) * mult;
         }
         return (iq1m_scale(b) * sc) * float4(z);
@@ -811,7 +848,8 @@ inline float4 iq_row_n(device const uchar *b, device const char *table, uint lan
         int delta = (h & 0x8000) ? -1 : 1;
         int mult = int(1 + 2 * ((h >> 12) & 7));
         int4 z = 0;
-        for (uint t = 0; t < tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             z[t] = ((dot_short4x2(t0, t1, x0[t], x1[t]) << 3) + delta * sx[t]) * mult;
         }
         return (scale16(b) * sc) * float4(z);
@@ -822,15 +860,16 @@ inline float4 iq_row_n(device const uchar *b, device const char *table, uint lan
         else if (KIND == 17) iq2xs_weights(b, table, lane, t0, t1, mult);
         else iq2s_weights(b, table, lane, t0, t1, mult);
         int4 z = 0;
-        for (uint t = 0; t < tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             z[t] = dot_short4x2(t0, t1, x0[t], x1[t]) * mult;
         }
         return (scale16(b) * sc) * float4(z);
     }
 }
 
-template<uint KIND, uint BLK>
-inline void iq_group(device const uchar *weights, device const char *activation,
+template<uint KIND, uint BLK, uint N>
+inline void iq_tile(device const uchar *weights, device const char *activation,
                      device const float *scales, device float *out,
                      device const char *table, constant Params &p,
                      uint tid, uint lane) {
@@ -845,23 +884,37 @@ inline void iq_group(device const uchar *weights, device const char *activation,
         short4 x0[4], x1[4];
         int4 sx = 0;
         device const char *xbase = activation + 256 * i + lane * 8;
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             device const char4 *xv = (device const char4 *)(xbase + t * p.qStep);
             x0[t] = short4(xv[0]);
             x1[t] = short4(xv[1]);
             if (KIND == 29 || KIND == 19) sx[t] = sum8(x0[t], x1[t]);
         }
-        float4 sc = 0.125f * ((p.tokens == 1) ? float4(scales[i]) : read4_d(scales + i, p));
-        total0 += iq_row_n<KIND>(base0 + i * BLK, table, lane, x0, x1, sx, sc, p.tokens);
-        if (has1) total1 += iq_row_n<KIND>(base1 + i * BLK, table, lane, x0, x1, sx, sc, p.tokens);
+        float4 sc = 0.125f * ((N == 1) ? float4(scales[i]) : read4_d(scales + i, p));
+        total0 += iq_row_n<KIND, N>(base0 + i * BLK, table, lane, x0, x1, sx, sc);
+        if (has1) total1 += iq_row_n<KIND, N>(base1 + i * BLK, table, lane, x0, x1, sx, sc);
     }
     total0 = simd_sum(total0);
     if (has1) total1 = simd_sum(total1);
     if (lane == 0) {
-        for (uint t = 0; t < p.tokens; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < N; ++t) {
             out[t * p.oStep + row0] = total0[t];
             if (has1) out[t * p.oStep + row0 + 1] = total1[t];
         }
+    }
+}
+
+template<uint KIND, uint BLK>
+inline void iq_group(device const uchar *weights, device const char *activation,
+                     device const float *scales, device float *out,
+                     device const char *table, constant Params &p,
+                     uint tid, uint lane) {
+    switch (p.tokens) {
+        case 2: iq_tile<KIND,BLK,2>(weights, activation, scales, out, table, p, tid, lane); break;
+        case 3: iq_tile<KIND,BLK,3>(weights, activation, scales, out, table, p, tid, lane); break;
+        case 4: iq_tile<KIND,BLK,4>(weights, activation, scales, out, table, p, tid, lane); break;
     }
 }
 
