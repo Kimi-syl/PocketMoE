@@ -3,9 +3,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use pmoe_format::{Archive, Tensor, read_at};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -64,6 +64,53 @@ impl Lease {
     }
 }
 type Job = (Key, Arc<Slot>);
+#[derive(Default)]
+struct QueueState {
+    demand: VecDeque<Job>,
+    prefetch: VecDeque<Job>,
+    closed: bool,
+}
+/// Workers always pop a demand miss before any queued lookahead read. The
+/// state is bounded by the cache capacity: every queued job already owns a slot.
+#[derive(Default)]
+struct WorkQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+impl WorkQueue {
+    fn submit(&self, job: Job, demand: bool) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            bail!("expert worker stopped");
+        }
+        if demand {
+            state.demand.push_back(job);
+        } else {
+            state.prefetch.push_back(job);
+        }
+        self.ready.notify_one();
+        Ok(())
+    }
+    fn next(&self) -> Option<Job> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(job) = state.demand.pop_front() {
+                return Some(job);
+            }
+            if let Some(job) = state.prefetch.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.ready.notify_all();
+    }
+}
 const GHOST_WINDOW: u64 = 64;
 // Score predictions only on the immediately following visit. A later cache
 // hit cannot have hidden the I/O for the intended decode step.
@@ -103,7 +150,7 @@ impl Lookahead {
 }
 pub struct Ring {
     lookahead: Vec<Lookahead>,
-    sender: Option<mpsc::SyncSender<Job>>,
+    queue: Option<Arc<WorkQueue>>,
     workers: Vec<thread::JoinHandle<()>>,
     capacity: usize,
     ceiling: usize,
@@ -155,22 +202,18 @@ impl Ring {
             capacity >= 1,
             "expert budget too small, need {stride} bytes per slot"
         );
-        let (sender, receiver) = mpsc::sync_channel::<Job>(capacity);
-        let rx = Arc::new(Mutex::new(receiver));
+        let queue = Arc::new(WorkQueue::default());
         let packed = archive.packed;
         let mut workers = Vec::new();
         for n in 0..threads {
             let file = archive.file.try_clone()?;
-            let rx = rx.clone();
+            let queue = queue.clone();
             let projections = planes.clone();
             workers.push(
                 thread::Builder::new()
                     .name(format!("pmoe-io-{n}"))
                     .spawn(move || {
-                        loop {
-                            let Ok((Key(layer, id), slot)) = ({ rx.lock().unwrap().recv() }) else {
-                                break;
-                            };
+                        while let Some((Key(layer, id), slot)) = queue.next() {
                             let mut data = slot.content.lock().unwrap();
                             let start = Instant::now();
                             data.error =
@@ -187,7 +230,7 @@ impl Ring {
         let ghost_step = planes.iter().map(|p| vec![0u64; p[0].planes()]).collect();
         let ghost_hits = planes.iter().map(|p| vec![0u16; p[0].planes()]).collect();
         Ok(Self {
-            sender: Some(sender),
+            queue: Some(queue),
             workers,
             capacity,
             ceiling: capacity,
@@ -437,11 +480,10 @@ impl Ring {
                 ready: Condvar::new(),
             })
         };
-        self.sender
+        self.queue
             .as_ref()
-            .unwrap()
-            .send((key, slot.clone()))
-            .map_err(|_| anyhow::anyhow!("expert worker stopped"))?;
+            .context("expert worker stopped")?
+            .submit((key, slot.clone()), !predict)?;
         self.insert(
             key,
             Entry {
@@ -460,7 +502,9 @@ impl Ring {
 }
 impl Drop for Ring {
     fn drop(&mut self) {
-        drop(self.sender.take());
+        if let Some(queue) = self.queue.take() {
+            queue.close();
+        }
         for t in self.workers.drain(..) {
             let _ = t.join();
         }
@@ -469,6 +513,36 @@ impl Drop for Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn demand_reads_overtake_queued_prefetch() {
+        let queue = WorkQueue::default();
+        let slot = make_slot();
+        for id in 0..6 {
+            queue.submit((Key(0, id), slot.clone()), false).unwrap();
+        }
+        queue.submit((Key(1, 3), slot.clone()), true).unwrap();
+        queue.submit((Key(1, 4), slot.clone()), true).unwrap();
+        let mut order = Vec::new();
+        for _ in 0..8 {
+            order.push(queue.next().unwrap().0);
+        }
+        assert_eq!(
+            order,
+            [
+                Key(1, 3),
+                Key(1, 4),
+                Key(0, 0),
+                Key(0, 1),
+                Key(0, 2),
+                Key(0, 3),
+                Key(0, 4),
+                Key(0, 5),
+            ]
+        );
+        queue.close();
+        assert!(queue.next().is_none());
+        assert!(queue.submit((Key(2, 0), slot), true).is_err());
+    }
     #[test]
     fn lookahead_limits_waste_and_recovers() {
         let mut state = Lookahead::default();
@@ -492,7 +566,7 @@ mod tests {
     }
     fn sample_ring(capacity: usize, layers: usize) -> Ring {
         Ring {
-            sender: None,
+            queue: None,
             workers: vec![],
             capacity,
             ceiling: capacity,
