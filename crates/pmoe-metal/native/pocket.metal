@@ -1825,7 +1825,9 @@ kernel void draft_attention(
     float4 q4 = ((device const float4 *)(q + token * 2048 + head * 128))[lane];
     float4 acc = 0.0f;
     float peak = -INFINITY, mass = 0.0f;
-    for (uint i = 0; i < p.ctx; ++i) {
+    // Sliding window: oldest context rows are evicted before noise tokens.
+    uint skip = (p.ctx + token + 1 > 2048u) ? (p.ctx + token + 1 - 2048u) : 0u;
+    for (uint i = skip; i < p.ctx; ++i) {
         draft_attend(q4, ctx + i * 512 + kvh * 128, ctx + i * 512 + 256 + kvh * 128,
                      lane, peak, mass, acc);
     }
