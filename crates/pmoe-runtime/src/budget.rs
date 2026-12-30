@@ -68,10 +68,17 @@ impl Budget {
         if let Some(free) = free {
             if free < LOW {
                 // Free committed slots. Lowering only an unused upper bound
-                // would do nothing for a session whose KV has grown.
-                next = next.min(live.saturating_sub((HEADROOM - free).div_ceil(stride)));
-                self.discard_scratch = true;
-                self.hold = HOLD;
+                // would do nothing for a session whose KV has grown. Poll
+                // runs at every layer boundary, though, and the free-memory
+                // figure lags slot release: subtracting the full headroom
+                // deficit again each layer would ratchet the cache to its
+                // floor within one token. Shrink once per hold window,
+                // unless free memory is critically low.
+                if self.hold == 0 || free < LOW / 2 {
+                    next = next.min(live.saturating_sub((HEADROOM - free).div_ceil(stride)));
+                    self.discard_scratch = true;
+                    self.hold = HOLD;
+                }
             } else if self.automatic && !warned && self.hold == 0 {
                 let safe = live.saturating_add(free.saturating_sub(HEADROOM) / stride);
                 if safe < limit {
@@ -160,5 +167,34 @@ mod tests {
         assert_eq!(manual.desired(Some(720 * MIB), 600, 1400, 1400, MIB), 1400);
         manual.pressure.store(true, Ordering::Release);
         assert_eq!(manual.desired(None, 600, 1400, 1400, MIB), 344);
+    }
+
+    #[test]
+    fn low_free_shrink_does_not_ratchet_every_layer() {
+        let mut b = Budget {
+            automatic: true,
+            ..Default::default()
+        };
+        let n = b.desired(Some(320 * MIB), 850, 1024, 2800, MIB);
+        assert_eq!(n, 594);
+        // The free figure has not caught up with the released slots yet.
+        // Per-layer polls at the same reading must hold the new size, not
+        // subtract the same deficit 40 times per token.
+        for _ in 0..100 {
+            assert_eq!(b.desired(Some(320 * MIB), n, n, 2800, MIB), n);
+        }
+        // Still low after the hold window: shrink again.
+        let mut shrunk = n;
+        for _ in 0..HOLD {
+            shrunk = b.desired(Some(320 * MIB), shrunk, shrunk, 2800, MIB);
+        }
+        assert!(shrunk < n, "persistent pressure must keep trimming");
+        // Critically low memory bypasses the hold immediately.
+        let mut b = Budget {
+            automatic: true,
+            ..Default::default()
+        };
+        let n = b.desired(Some(320 * MIB), 850, 1024, 2800, MIB);
+        assert!(b.desired(Some(100 * MIB), n, n, 2800, MIB) < n);
     }
 }
