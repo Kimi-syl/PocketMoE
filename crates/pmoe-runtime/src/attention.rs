@@ -9,6 +9,14 @@ use rayon::prelude::*;
 mod tests {
     use super::*;
     #[test]
+    fn first_sparse_pool() {
+        assert!(!needs_query(2048));
+        assert!(!needs_query(2051));
+        assert!(needs_query(2052));
+        assert!(needs_query(98304));
+    }
+
+    #[test]
     #[ignore = "requires Qwen4 shard one and about 700 MiB of KV pages"]
     fn synthetic_deep_qsa() -> Result<()> {
         let a = Archive::open(std::env::var("PMOE_PACKED")?)?;
@@ -29,13 +37,25 @@ mod tests {
                 seq.store_pool_at(0, i, &row[1152..1280])?;
             }
         }
+        let xs = [&data[..2048], &data[512..2560], &data[1024..3072]];
+        let [_, _, _, _, iq] = Matrix::group([&qsa.q, &qsa.k, &qsa.v, &qsa.ik, &qsa.iq], &xs);
+        for (i, q) in iq.into_iter().enumerate() {
+            let at = 2050 + i;
+            let visible = qsa.select_at(Some(q), &mut seq, 0, at)?;
+            let baseline = qsa.select_at(Some(qsa.iq.mv(xs[i])), &mut seq, 0, at)?;
+            assert_eq!(visible, baseline);
+            assert_eq!(visible.len(), [2051, 2048, 2049][i]);
+        }
+        // Restore the synthetic pool after the boundary check.
+        let row = &data[(2051 * 197) % 128000..];
+        seq.store_pool_at(0, 2051, &row[1152..1280])?;
         let mut samples = Vec::new();
         let mut fingerprint = 0u64;
         for i in 0..16 {
             let x = &data[i * 256..];
             let start = std::time::Instant::now();
             let y = qsa.attend_one(
-                &x[..2048],
+                Some(qsa.iq.mv(&x[..2048])),
                 x[..8192].to_vec(),
                 x[..512].to_vec(),
                 x[512..1024].to_vec(),
@@ -58,6 +78,21 @@ mod tests {
         );
         Ok(())
     }
+}
+
+const SELECT_POOLS: usize = 512;
+const POOL: usize = 4;
+fn needs_query(end: usize) -> bool {
+    end / POOL > SELECT_POOLS
+}
+
+pub(crate) struct QsaInputs {
+    pub inject: Vec<Vec<f32>>,
+    pub qs: Vec<Vec<f32>>,
+    pub ks: Vec<Vec<f32>>,
+    pub vs: Vec<Vec<f32>>,
+    pub iks: Vec<Vec<f32>>,
+    pub iqs: Option<Vec<Vec<f32>>>,
 }
 
 pub struct Qsa {
@@ -93,7 +128,7 @@ impl Qsa {
     }
     fn select_at(
         &self,
-        x: &[f32],
+        query_input: Option<Vec<f32>>,
         seq: &mut Sequence,
         slot: usize,
         pos: usize,
@@ -114,10 +149,11 @@ impl Qsa {
         // All complete pools fit until the 513th. The partial tail is always visible.
         // The query's own incomplete pool is traversed newest first. The
         // order matters to online softmax rounding before the next Q8 input.
-        if pools <= 512 {
+        if !needs_query(count) {
             return Ok((0..4 * pools).chain((4 * pools..count).rev()).collect());
         }
-        let mut q = self.iq.mv(x);
+        let mut q =
+            query_input.ok_or_else(|| anyhow::anyhow!("index query missing after pool limit"))?;
         for h in q.chunks_exact_mut(128) {
             norm(h, &self.iqn);
             rope(h, count - 1);
@@ -139,7 +175,7 @@ impl Qsa {
                 sums.into_iter().map(|x| (x as f32).max(0.)).sum::<f32>()
             })
             .collect();
-        let mut picked = top(&scores, 512);
+        let mut picked = top(&scores, SELECT_POOLS);
         picked.sort_unstable();
         Ok(picked
             .into_iter()
@@ -149,7 +185,7 @@ impl Qsa {
     }
     fn attend_one(
         &self,
-        x: &[f32],
+        iq: Option<Vec<f32>>,
         mut q: Vec<f32>,
         mut k: Vec<f32>,
         mut v: Vec<f32>,
@@ -167,7 +203,7 @@ impl Qsa {
             hadamard(h);
         }
         seq.store_at(slot, pos, &k, &v, ik)?;
-        let visible = self.select_at(x, seq, slot, pos)?;
+        let visible = self.select_at(iq, seq, slot, pos)?;
         let mut y = vec![0.; 4096];
         // Neighboring query heads share the same KV head. Read and decode
         // each value once per pair while preserving online softmax order.
@@ -226,44 +262,74 @@ impl Qsa {
             });
         Ok(y)
     }
-    pub(crate) fn input_projections(&self) -> [pmoe_metal::Projection<'_>; 4] {
-        [
+    pub(crate) fn input_projections(&self, end: usize) -> Vec<pmoe_metal::Projection<'_>> {
+        let mut projections = Vec::with_capacity(5);
+        projections.extend([
             self.q.projection(),
             self.k.projection(),
             self.v.projection(),
             self.ik.projection(),
-        ]
+        ]);
+        if needs_query(end) {
+            projections.push(self.iq.projection());
+        }
+        projections
     }
-    #[allow(clippy::too_many_arguments)]
+
     pub fn attend_precomputed(
         &self,
-        xs: &[Vec<f32>],
-        inject: Vec<Vec<f32>>,
-        qs: Vec<Vec<f32>>,
-        ks: Vec<Vec<f32>>,
-        vs: Vec<Vec<f32>>,
-        iks: Vec<Vec<f32>>,
+        inputs: QsaInputs,
         seq: &mut Sequence,
         slot: usize,
         base_pos: usize,
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, &Matrix)> {
-        let mut ys = Vec::with_capacity(xs.len());
+        let QsaInputs {
+            inject,
+            qs,
+            ks,
+            vs,
+            iks,
+            iqs,
+        } = inputs;
+        let mut iq = iqs.unwrap_or_default().into_iter();
+        let mut ys = Vec::with_capacity(qs.len());
         for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
-            ys.push(self.attend_one(&xs[i], q, k, v, ik, seq, slot, base_pos + i)?);
+            ys.push(self.attend_one(iq.next(), q, k, v, ik, seq, slot, base_pos + i)?);
         }
         Ok((ys, inject, &self.out))
     }
-    pub fn attend(
+
+    pub fn inputs(
         &self,
         mixer: &crate::Mixer,
         hs: &[Vec<f32>],
-        seq: &mut Sequence,
-        slot: usize,
         base_pos: usize,
         chained: bool,
-    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, &Matrix)> {
-        let (xs, inject, [qs, ks, vs, iks]) =
-            mixer.inputs(hs, [&self.q, &self.k, &self.v, &self.ik], chained);
-        self.attend_precomputed(&xs, inject, qs, ks, vs, iks, seq, slot, base_pos)
+    ) -> QsaInputs {
+        // A batch crossing the 513th pool needs IQ only for its suffix.
+        // Computing the full fifth projection avoids a new submission per token.
+        if needs_query(base_pos + hs.len()) {
+            let (_, inject, [qs, ks, vs, iks, iqs]) =
+                mixer.inputs(hs, [&self.q, &self.k, &self.v, &self.ik, &self.iq], chained);
+            QsaInputs {
+                inject,
+                qs,
+                ks,
+                vs,
+                iks,
+                iqs: Some(iqs),
+            }
+        } else {
+            let (_, inject, [qs, ks, vs, iks]) =
+                mixer.inputs(hs, [&self.q, &self.k, &self.v, &self.ik], chained);
+            QsaInputs {
+                inject,
+                qs,
+                ks,
+                vs,
+                iks,
+                iqs: None,
+            }
+        }
     }
 }

@@ -8,7 +8,7 @@ mod math;
 mod moe;
 mod recurrent;
 use anyhow::{Result, ensure};
-use attention::Qsa;
+use attention::{Qsa, QsaInputs};
 use math::Matrix;
 use moe::{ChainNext, ChainOutcome, Mixer, Moe, combine};
 use pmoe_cache::Ring;
@@ -233,14 +233,7 @@ impl Model {
                 ffn_injects: Vec<Vec<f32>>,
                 pre_logits: Option<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)>,
             },
-            QsaInputs {
-                xs: Vec<Vec<f32>>,
-                inject: Vec<Vec<f32>>,
-                qs: Vec<Vec<f32>>,
-                ks: Vec<Vec<f32>>,
-                vs: Vec<Vec<f32>>,
-                iks: Vec<Vec<f32>>,
-            },
+            Sparse(QsaInputs),
         }
         std::thread::scope(|scope| -> Result<()> {
             let mut ple_job =
@@ -278,28 +271,12 @@ impl Model {
                             ffn_injects,
                             pre_logits,
                         } => (ffn_inputs, ffn_injects, pre_logits),
-                        PendingNext::QsaInputs {
-                            xs,
-                            inject,
-                            qs,
-                            ks,
-                            vs,
-                            iks,
-                        } => {
+                        PendingNext::Sparse(inputs) => {
                             let Attention::Sparse(a) = &l.attn else {
                                 unreachable!("QSA pending state on Delta layer");
                             };
-                            let (ys, inject, output) = a.attend_precomputed(
-                                &xs,
-                                inject,
-                                qs,
-                                ks,
-                                vs,
-                                iks,
-                                seq,
-                                i / 4,
-                                base_pos,
-                            )?;
+                            let (ys, inject, output) =
+                                a.attend_precomputed(inputs, seq, i / 4, base_pos)?;
                             l.ffn_mix.after_attention(
                                 &mut hs, output, &ys, &inject, &l.moe, next, chained,
                             )
@@ -338,8 +315,9 @@ impl Model {
                                 )
                             }
                             Attention::Sparse(a) => {
+                                let inputs = a.inputs(&l.attn_mix, &hs, base_pos, chained);
                                 let (ys, inject, output) =
-                                    a.attend(&l.attn_mix, &hs, seq, i / 4, base_pos, chained)?;
+                                    a.attend_precomputed(inputs, seq, i / 4, base_pos)?;
                                 l.ffn_mix.after_attention(
                                     &mut hs, output, &ys, &inject, &l.moe, next, chained,
                                 )
@@ -381,7 +359,7 @@ impl Model {
                                 if let Some(next_mix) = next_layer.attn_mix.metal() {
                                     ChainNext::Mixer {
                                         next_mix,
-                                        projections: nq.input_projections().to_vec(),
+                                        projections: nq.input_projections(base_pos + b),
                                     }
                                 } else {
                                     ChainNext::None
@@ -451,14 +429,14 @@ impl Model {
                         if i + 1 == layers.len() {
                             head_logits = projs.next();
                         } else {
-                            pending = PendingNext::QsaInputs {
-                                xs: res.mixed,
+                            pending = PendingNext::Sparse(QsaInputs {
                                 inject: res.inject,
                                 qs: projs.next().unwrap(),
                                 ks: projs.next().unwrap(),
                                 vs: projs.next().unwrap(),
                                 iks: projs.next().unwrap(),
-                            };
+                                iqs: projs.next(),
+                            });
                         }
                     }
                 }
