@@ -47,7 +47,7 @@ struct DeltaStepParams {
 };
 struct ExpertRun { uint64_t weight; uint32_t first, count; };
 static_assert(sizeof(ExpertRun) == 16 && 768 + 64 * sizeof(ExpertRun) <= 4096);
-struct RoutedParams { uint32_t kind, rows, cols, stride, offset, upOffset, blockBytes; };
+struct RoutedParams { uint32_t kind, rows, cols, stride, offset, upOffset, blockBytes, outStep; };
 struct MoeTask {
     void *handle;
     uint32_t gateOffset, upOffset, downOffset;
@@ -98,7 +98,7 @@ id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine, psoMixCombine
 id<MTLComputePipelineState> psoDeltaConv, psoDeltaRecur, psoDeltaGate;
 
 id<MTLBuffer> grids, activation, scales, output;
-id<MTLBuffer> moeGate, moeUp, moeMidQ, moeMidD, moeDown;
+id<MTLBuffer> moeGate, moeMidQ, moeMidD, moeDown;
 id<MTLBuffer> mixIn, mixNorm, moeMeta;
 id<MTLBuffer> deltaQkvz, deltaBa, deltaConv, deltaFactors, deltaMid, deltaInject, dummyTape, moePostHs;
 std::mutex lock;
@@ -292,8 +292,8 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         activation = [device newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared];
         scales     = [device newBufferWithLength:32 * 1024 options:MTLResourceStorageModeShared];
         output     = [device newBufferWithLength:8 * 1024 * 1024 options:MTLResourceStorageModeShared];
-        moeGate    = [device newBufferWithLength:72 * 512 * sizeof(float) options:MTLResourceStorageModePrivate];
-        moeUp      = [device newBufferWithLength:72 * 512 * sizeof(float) options:MTLResourceStorageModePrivate];
+        // Gate then up for each task. The same storage is reused after SwiGLU.
+        moeGate    = [device newBufferWithLength:72 * 1024 * sizeof(float) options:MTLResourceStorageModePrivate];
         moeMidQ    = [device newBufferWithLength:72 * 512 options:MTLResourceStorageModePrivate];
         moeMidD    = [device newBufferWithLength:72 * 256 options:MTLResourceStorageModePrivate];
         moeDown    = [device newBufferWithLength:72 * 2048 * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -309,7 +309,7 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         dummyTape = [device newBufferWithLength:256 options:MTLResourceStorageModePrivate];
         moePostHs  = [device newBufferWithLength:8 * 8192 * sizeof(float) options:MTLResourceStorageModeShared];
         return queue && grids && activation && scales && output &&
-               moeGate && moeUp && moeMidQ && moeMidD && moeDown &&
+               moeGate && moeMidQ && moeMidD && moeDown &&
                mixIn && mixNorm && moeMeta &&
                deltaQkvz && deltaBa && deltaConv && deltaFactors && deltaMid && deltaInject && dummyTape && moePostHs;
     }
@@ -480,6 +480,7 @@ bool encodeMoeStages(
     }
 
     const size_t hiddenBytes = size_t(hiddenRows) * sizeof(float);
+    const size_t pairBytes = 2 * hiddenBytes;
     const size_t downBytes = size_t(outRows) * sizeof(float);
 
     auto encodeRouted = [&](bool down) {
@@ -487,7 +488,8 @@ bool encodeMoeStages(
         uint32_t cols = down ? hiddenRows : inCols;
         uint32_t stride = down ? layout.downStride : layout.gateStride;
         RoutedParams params = {kind, down ? outRows : hiddenRows, cols, stride,
-            down ? layout.downOffset : layout.gateOffset, layout.upOffset, stride / (cols / 256)};
+            down ? layout.downOffset : layout.gateOffset, layout.upOffset, stride / (cols / 256),
+            down ? outRows : 2 * hiddenRows};
         [encoder setComputePipelineState:psoRouted];
         [encoder setBuffer:moeMeta offset:768 atIndex:0];
         [encoder setBuffer:(down ? moeMidQ : activation) offset:0 atIndex:1];
@@ -495,7 +497,6 @@ bool encodeMoeStages(
         [encoder setBuffer:(down ? moeDown : moeGate) offset:0 atIndex:3];
         [encoder setBuffer:grids offset:0 atIndex:4];
         [encoder setBytes:&params length:sizeof(params) atIndex:5];
-        [encoder setBuffer:moeUp offset:0 atIndex:6];
         size_t rows = down ? outRows : 2 * hiddenRows;
         [encoder dispatchThreads:MTLSizeMake(rows * 32, runCount, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -517,12 +518,22 @@ bool encodeMoeStages(
         id<MTLBuffer> w = (__bridge id<MTLBuffer>)first.handle;
         size_t aOff = dedupSingle ? 0 : i * qStep;
         size_t sOff = dedupSingle ? 0 : i * dStepBytes;
-        Params pg = { first.gateKind, hiddenRows, inCols, first.gateStride, first.gateOffset,
-                      uint32_t(run), uint32_t(qStep), uint32_t(dStepBytes / 4), hiddenRows };
-        encodeProjection(encoder, w, activation, aOff, scales, sOff, moeGate, i * hiddenBytes, pg);
-        Params pu = { first.upKind, hiddenRows, inCols, first.upStride, first.upOffset,
-                      uint32_t(run), uint32_t(qStep), uint32_t(dStepBytes / 4), hiddenRows };
-        encodeProjection(encoder, w, activation, aOff, scales, sOff, moeUp, i * hiddenBytes, pu);
+        // A packed expert has two consecutive matrices in the same format.
+        // One projection covers both planes. Padded or mixed layouts retain
+        // the two dispatches and write the very same interleaved slots.
+        const bool paired = first.gateKind == first.upKind &&
+            first.gateStride == first.upStride &&
+            size_t(first.gateOffset) + size_t(first.gateStride) * hiddenRows == first.upOffset;
+        Params pg = { first.gateKind, paired ? 2 * hiddenRows : hiddenRows, inCols,
+                      first.gateStride, first.gateOffset, uint32_t(run),
+                      uint32_t(qStep), uint32_t(dStepBytes / 4), 2 * hiddenRows };
+        encodeProjection(encoder, w, activation, aOff, scales, sOff, moeGate, i * pairBytes, pg);
+        if (!paired) {
+            Params pu = { first.upKind, hiddenRows, inCols, first.upStride, first.upOffset,
+                          uint32_t(run), uint32_t(qStep), uint32_t(dStepBytes / 4), 2 * hiddenRows };
+            encodeProjection(encoder, w, activation, aOff, scales, sOff,
+                             moeGate, i * pairBytes + hiddenBytes, pu);
+        }
         i += run;
     }
     if (shared) {
@@ -534,11 +545,11 @@ bool encodeMoeStages(
             size_t aOff = dedupSingle ? qStep : slot * qStep;
             size_t sOff = dedupSingle ? dStepBytes : slot * dStepBytes;
             Params pg = { shared->gateKind, hiddenRows, inCols, shared->gateStride, shared->gateOffset,
-                          uint32_t(run), uint32_t(qStep), uint32_t(dStepBytes / 4), hiddenRows };
-            encodeProjection(encoder, wg, activation, aOff, scales, sOff, moeGate, slot * hiddenBytes, pg);
+                          uint32_t(run), uint32_t(qStep), uint32_t(dStepBytes / 4), 2 * hiddenRows };
+            encodeProjection(encoder, wg, activation, aOff, scales, sOff, moeGate, slot * pairBytes, pg);
             Params pu = { shared->upKind, hiddenRows, inCols, shared->upStride, shared->upOffset,
-                          uint32_t(run), uint32_t(qStep), uint32_t(dStepBytes / 4), hiddenRows };
-            encodeProjection(encoder, wu, activation, aOff, scales, sOff, moeUp, slot * hiddenBytes, pu);
+                          uint32_t(run), uint32_t(qStep), uint32_t(dStepBytes / 4), 2 * hiddenRows };
+            encodeProjection(encoder, wu, activation, aOff, scales, sOff, moeGate, slot * pairBytes + hiddenBytes, pu);
             t += run;
         }
     }
@@ -546,11 +557,11 @@ bool encodeMoeStages(
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     auto encodeSwiGlu = [&](size_t startSlot, size_t count, bool block32) {
-        SwiGluParams sp = { uint32_t(count), hiddenRows, hiddenRows, hiddenRows,
+        SwiGluParams sp = { uint32_t(count), hiddenRows, 2 * hiddenRows, 2 * hiddenRows,
                             hiddenRows, 64, block32 ? 1u : 0u };
         [encoder setComputePipelineState:psoSwiGlu];
-        [encoder setBuffer:moeGate offset:startSlot * hiddenBytes atIndex:0];
-        [encoder setBuffer:moeUp offset:startSlot * hiddenBytes atIndex:1];
+        [encoder setBuffer:moeGate offset:startSlot * pairBytes atIndex:0];
+        [encoder setBuffer:moeGate offset:startSlot * pairBytes + hiddenBytes atIndex:1];
         [encoder setBuffer:moeMidQ offset:startSlot * hiddenRows atIndex:2];
         [encoder setBuffer:moeMidD offset:startSlot * 256 atIndex:3];
         [encoder setBytes:&sp length:sizeof(sp) atIndex:4];
@@ -1124,7 +1135,7 @@ extern "C" bool pm_gpu_moe_delta(
             [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!encoder) return false;
 
-        // 1. Current layer MoE -> reduced output in moeGate (<= 64 KB <= 147 KB).
+        // 1. Current layer MoE -> reduced output in moeGate (<= 64 KB <= 294 KB).
         if (!encodeMoeStages(encoder, 2048, 512, 2048,
                              tokensIn, tokenCount, tasks, taskCount, shared, false, moeGate)) {
             [encoder endEncoding];

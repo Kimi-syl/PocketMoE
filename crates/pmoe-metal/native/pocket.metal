@@ -999,7 +999,7 @@ struct ExpertRun {
     uint first, count;
 };
 struct RoutedParams {
-    uint kind, rows, cols, stride, offset, upOffset, blockBytes;
+    uint kind, rows, cols, stride, offset, upOffset, blockBytes, outStep;
 };
 kernel void pmoe_routed(
     device const ExpertRun *runs [[buffer(0)]],
@@ -1008,7 +1008,6 @@ kernel void pmoe_routed(
     device float *out [[buffer(3)]],
     device const char *table [[buffer(4)]],
     constant RoutedParams &p [[buffer(5)]],
-    device float *up [[buffer(6)]],
     uint2 tid [[thread_position_in_grid]],
     ushort simdLane [[thread_index_in_simdgroup]])
 {
@@ -1041,9 +1040,7 @@ kernel void pmoe_routed(
     total = simd_sum(total);
     if (lane == 0) {
         for (uint t = 0; t < count; ++t) {
-            uint idx = (first+t)*p.rows + row;
-            if (isUp) up[idx] = total[t];
-            else out[idx] = total[t];
+            out[(first+t)*p.outStep + line] = total[t];
         }
     }
 }

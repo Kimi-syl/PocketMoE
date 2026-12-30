@@ -455,6 +455,92 @@ fn fused_moe_and_mixer_match_cpu() -> Result<()> {
     Ok(())
 }
 
+/// A gap between gate and up forces the generic two-dispatch fallback. Both
+/// layouts contain identical bytes and exercise all projection run lengths.
+#[test]
+fn adjacent_expert_planes_match_padded() -> Result<()> {
+    activate()?;
+    let mut seed = 8421u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let xs: Vec<Vec<f32>> = (0..8)
+        .map(|_| (0..2048).map(|_| byte() as f32 / 128. - 1.).collect())
+        .collect();
+    let refs: Vec<_> = xs.iter().map(Vec::as_slice).collect();
+    for k in [Kind::IQ1M, Kind::IQ2XXS, Kind::Q4K, Kind::Q8_0] {
+        let down = Kind::IQ2XS;
+        let plane = k.bytes(2048)? * 512;
+        let len = 2 * plane + down.bytes(512)? * 2048;
+        let mut packed = Vec::new();
+        let mut padded = Vec::new();
+        for _ in 0..8 {
+            let mut b = Buffer::new(len)?;
+            fill_quant(&mut b[..2 * plane], k, &mut byte);
+            fill_quant(&mut b[2 * plane..], down, &mut byte);
+            let mut alt = Buffer::new(len + 256)?;
+            alt[..plane].copy_from_slice(&b[..plane]);
+            alt[plane + 256..].copy_from_slice(&b[plane..]);
+            packed.push(b);
+            padded.push(alt);
+        }
+        for n in [1, 2, 3, 4, 5, 8] {
+            let mut tasks = [Vec::new(), Vec::new()];
+            for (mode, (buffers, gap)) in [(&padded, 256), (&packed, 0)].into_iter().enumerate() {
+                for (rank, buffer) in buffers.iter().enumerate() {
+                    for token in 0..n {
+                        tasks[mode].push(MoeExpertTask {
+                            rank,
+                            token,
+                            buffer,
+                            weight: 0.125,
+                            gate_offset: 0,
+                            up_offset: plane + gap,
+                            down_offset: 2 * plane + gap,
+                            gate_kind: k,
+                            up_kind: k,
+                            down_kind: down,
+                        });
+                    }
+                }
+            }
+            let bench = k == Kind::IQ1M && matches!(n, 1 | 3 | 8);
+            let mut samples = [Vec::new(), Vec::new()];
+            for trial in 0..if bench { 12 } else { 1 } {
+                let mut pair = [vec![], vec![]];
+                for mode in [trial % 2, 1 - trial % 2] {
+                    let start = std::time::Instant::now();
+                    pair[mode] =
+                        pmoe_metal::moe_with_grouping(&refs[..n], &tasks[mode], None, false)?;
+                    if trial > 0 {
+                        samples[mode].push(start.elapsed().as_micros());
+                    }
+                }
+                for (a, b) in pair[0].iter().zip(&pair[1]) {
+                    let changed = a
+                        .iter()
+                        .zip(b)
+                        .filter(|(x, y)| x.to_bits() != y.to_bits())
+                        .count();
+                    assert_eq!(changed, 0, "{k:?} paired vs padded n={n}");
+                    assert!(a.iter().all(|v| v.is_finite()));
+                }
+            }
+            if bench {
+                for sample in &mut samples {
+                    sample.sort_unstable();
+                }
+                eprintln!(
+                    "IQ1_M gate/up n={n} median_us separate={} paired={}",
+                    samples[0][5], samples[1][5]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exercise the actual eight-token, eight-expert limit including all 72
 /// scratch slots. Use a single-token dispatch as an independent layout oracle.
 #[test]
