@@ -29,6 +29,7 @@ struct RawMoeTask {
     down_stride: u32,
     token: u32,
     weight: f32,
+    rank: u32,
 }
 #[repr(C)]
 struct RawMoeShared {
@@ -389,6 +390,7 @@ pub(super) fn dispatch_moe(
                 down_stride: t.down_kind.bytes(512)?.try_into()?,
                 token: t.token.try_into()?,
                 weight: t.weight,
+                rank: t.rank.try_into()?,
             })
         })
         .collect::<Result<_>>()?;
@@ -678,6 +680,7 @@ fn build_moe_raw<'a>(
                 down_stride: t.down_kind.bytes(512)?.try_into()?,
                 token: t.token.try_into()?,
                 weight: t.weight,
+                rank: t.rank.try_into()?,
             })
         })
         .collect::<Result<_>>()?;

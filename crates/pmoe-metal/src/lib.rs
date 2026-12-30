@@ -232,6 +232,9 @@ pub struct MoeExpertTask<'a> {
     pub up_kind: Kind,
     pub down_kind: Kind,
     pub token: usize,
+    /// Router order within this token. Matrix dispatch may group tasks by
+    /// expert, but floating-point reduction must not depend on that grouping.
+    pub rank: usize,
     pub weight: f32,
 }
 pub struct MoeSharedSpec<'a> {

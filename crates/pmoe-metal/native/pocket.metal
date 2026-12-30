@@ -12,7 +12,7 @@ struct SwiGluParams {
 };
 
 struct ReduceParams {
-    uint tokens, rows, routedCount, downStride, hasShared, sharedOffset;
+    uint tokens, rows, downStride, hasShared, sharedOffset, start[9];
 };
 
 struct MixerNormParams {
@@ -1049,7 +1049,7 @@ kernel void pmoe_swiglu_quant(
 
 kernel void pmoe_weighted_reduce(
     device const float *downBuf [[buffer(0)]],
-    device const uint *taskTokens [[buffer(1)]],
+    device const uint *taskIndices [[buffer(1)]],
     device const float *taskWeights [[buffer(2)]],
     device const float *sharedAlphas [[buffer(3)]],
     device float *out [[buffer(4)]],
@@ -1061,10 +1061,8 @@ kernel void pmoe_weighted_reduce(
     uint t = tid / p.rows;
     uint r = tid % p.rows;
     float acc = 0.0f;
-    for (uint i = 0; i < p.routedCount; ++i) {
-        if (taskTokens[i] == t) {
-            acc = fma(taskWeights[i], downBuf[i * p.downStride + r], acc);
-        }
+    for (uint i = p.start[t]; i < p.start[t + 1]; ++i) {
+        acc = fma(taskWeights[i], downBuf[taskIndices[i] * p.downStride + r], acc);
     }
     if (p.hasShared) {
         acc = fma(sharedAlphas[t], downBuf[(p.sharedOffset + t) * p.downStride + r], acc);

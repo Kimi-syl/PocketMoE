@@ -295,6 +295,7 @@ fn fused_moe_and_mixer_match_cpu() -> Result<()> {
                 up_kind,
                 down_kind: Kind::IQ2XXS,
                 token: t,
+                rank: e,
                 weight: w,
             })
             .collect();
@@ -468,8 +469,10 @@ fn full_moe_scratch_and_mixed_quantization() -> Result<()> {
         let tasks = |n| {
             buffers
                 .iter()
-                .flat_map(|buffer| {
+                .enumerate()
+                .flat_map(|(rank, buffer)| {
                     (0..n).map(move |token| MoeExpertTask {
+                        rank,
                         buffer,
                         gate_offset: 0,
                         up_offset: len,
@@ -484,6 +487,15 @@ fn full_moe_scratch_and_mixed_quantization() -> Result<()> {
                 .collect::<Vec<_>>()
         };
         let batched = moe(&refs, &tasks(8), Some(&shared))?;
+        let mut reordered = tasks(8);
+        // Reverse expert runs while preserving token order inside each run.
+        // The exact same per-token result must come out of the reduction.
+        reordered.sort_by_key(|t| std::cmp::Reverse(t.rank));
+        assert_eq!(
+            moe(&refs, &reordered, Some(&shared))?,
+            batched,
+            "reordering expert work changed verification results"
+        );
         if down == Kind::IQ2XS {
             for n in [1, 2, 3, 5, 8] {
                 let full = tasks(n);
@@ -1229,6 +1241,7 @@ fn fused_moe_delta_and_mixer_match_separate() -> Result<()> {
                     up_kind: gk,
                     down_kind: dk,
                     token: t,
+                    rank: e,
                     weight: 0.125,
                 });
             }

@@ -55,6 +55,7 @@ struct MoeTask {
     uint32_t gateStride, upStride, downStride;
     uint32_t token;
     float weight;
+    uint32_t rank;
 };
 struct MoeShared {
     void *gateHandle, *upHandle, *downHandle;
@@ -73,7 +74,7 @@ struct MoeTokenIn {
 };
 struct Params { uint32_t kind, rows, cols, stride, offset, tokens, qStep, dStep, oStep; };
 struct SwiGluParams { uint32_t count, cols, gateStride, upStride, qStride, dStride, block32; };
-struct ReduceParams { uint32_t tokens, rows, routedCount, downStride, hasShared, sharedOffset; };
+struct ReduceParams { uint32_t tokens, rows, downStride, hasShared, sharedOffset, start[9]; };
 struct MixerNormParams { uint32_t tokens, qStep, dStep; };
 struct MixerSiluParams { uint32_t tokens, zStride, qStep, dStep, block32, hasInject; };
 struct MixerCombineParams { uint32_t tokens, gateStride, need256, need32; };
@@ -405,7 +406,7 @@ bool encodeMoeStages(
     char *actPtr = (char *)activation.contents;
     char *scPtr = (char *)scales.contents;
 
-    uint32_t *metaTokens = (uint32_t *)((char *)moeMeta.contents + 0);
+    uint32_t *metaIndices = (uint32_t *)((char *)moeMeta.contents + 0);
     float *metaWeights = (float *)((char *)moeMeta.contents + 256);
     float *metaAlphas = (float *)((char *)moeMeta.contents + 512);
 
@@ -446,8 +447,6 @@ bool encodeMoeStages(
         std::memcpy(scPtr, tin.routedD, tin.routedDBytes);
         for (size_t i = 0; i < taskCount; ++i) {
             if (tasks[i].token != 0) return false;
-            metaTokens[i] = 0;
-            metaWeights[i] = tasks[i].weight;
         }
         if (shared) {
             if (tin.sharedDBytes > dStepBytes) return false;
@@ -463,8 +462,6 @@ bool encodeMoeStages(
             if (tin.routedDBytes > dStepBytes) return false;
             std::memcpy(actPtr + i * qStep, tin.routedQ, inCols);
             std::memcpy(scPtr + i * dStepBytes, tin.routedD, tin.routedDBytes);
-            metaTokens[i] = t;
-            metaWeights[i] = tasks[i].weight;
         }
         if (shared) {
             for (size_t t = 0; t < tokenCount; ++t) {
@@ -599,8 +596,26 @@ bool encodeMoeStages(
 
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    ReduceParams rp = { uint32_t(tokenCount), outRows, uint32_t(taskCount), outRows,
-                        shared ? 1u : 0u, uint32_t(taskCount) };
+    // Keep expert runs contiguous for GEMV. Only reorder their output
+    // indices, once per submission, so each row reads its own token's
+    // contributions in router order. Tokens were bounds-checked above.
+    ReduceParams rp = { uint32_t(tokenCount), outRows, outRows,
+                        shared ? 1u : 0u, uint32_t(taskCount), {} };
+    for (size_t i = 0; i < taskCount; ++i) ++rp.start[tasks[i].token + 1];
+    for (size_t t = 0; t < tokenCount; ++t) rp.start[t + 1] += rp.start[t];
+    uint32_t used[8] = {};
+    for (uint32_t i = 0; i < taskCount; ++i) {
+        const auto &task = tasks[i];
+        const uint32_t base = rp.start[task.token];
+        uint32_t pos = base + used[task.token]++;
+        while (pos > base && tasks[metaIndices[pos - 1]].rank > task.rank) {
+            metaIndices[pos] = metaIndices[pos - 1];
+            metaWeights[pos] = metaWeights[pos - 1];
+            --pos;
+        }
+        metaIndices[pos] = i;
+        metaWeights[pos] = task.weight;
+    }
     [encoder setComputePipelineState:psoReduce];
     [encoder setBuffer:moeDown offset:0 atIndex:0];
     [encoder setBuffer:moeMeta offset:0 atIndex:1];

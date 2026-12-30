@@ -320,7 +320,9 @@ fn recover_moe(
         }
         Ok(())
     };
-    for t in tasks {
+    let mut ordered: Vec<_> = tasks.iter().collect();
+    ordered.sort_by_key(|t| (t.token, t.rank));
+    for t in ordered {
         add(
             t.token,
             t.weight,
@@ -458,7 +460,9 @@ impl Moe {
         let tasks: Vec<_> = guards
             .iter()
             .zip(weights)
-            .map(|(g, &weight)| pmoe_metal::MoeExpertTask {
+            .enumerate()
+            .map(|(rank, (g, &weight))| pmoe_metal::MoeExpertTask {
+                rank,
                 buffer: g.buffer(),
                 gate_offset: 0,
                 up_offset: up_off,
@@ -727,8 +731,12 @@ impl Moe {
                 .map(|x| sigmoid(self.shared_gate.mv(x)[0]))
                 .collect();
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-            let all_ready = leases.iter().all(|l| l.is_ready());
-            let late = if !all_ready && unique.len() >= 16 {
+            // Don't break a chain based on a racy observation of the I/O
+            // queue. The CPU add would otherwise run after the shared expert
+            // and silently change reduction order across identical requests.
+            let fuse_shared = self.can_fuse_shared();
+            let keep_chain = fuse_shared && !matches!(chain, ChainNext::None);
+            let late = if !keep_chain && unique.len() >= 16 {
                 single_late(
                     leases
                         .iter()
@@ -738,12 +746,11 @@ impl Moe {
             } else {
                 None
             };
-            let fuse_shared = self.can_fuse_shared();
             let [gate, up, down] = &self.weights;
             let up_off = gate.plane_size();
             let down_off = up_off + up.plane_size();
 
-            if fuse_shared && late.is_none() && !matches!(chain, ChainNext::None) {
+            if keep_chain {
                 let wait = std::time::Instant::now();
                 let guards = leases
                     .iter()
@@ -763,6 +770,7 @@ impl Moe {
                             up_kind: up.kind,
                             down_kind: down.kind,
                             token: t,
+                            rank: slot_pos,
                             weight: weights[t][slot_pos],
                         });
                     }
@@ -851,6 +859,7 @@ impl Moe {
                             up_kind: up.kind,
                             down_kind: down.kind,
                             token: t,
+                            rank: slot_pos,
                             weight: weights[t][slot_pos],
                         });
                     }
@@ -1090,6 +1099,7 @@ mod tests {
         packed[g.len()..2 * g.len()].copy_from_slice(&g);
         packed[2 * g.len()..].copy_from_slice(&d);
         let task = |token, weight| MoeExpertTask {
+            rank: 0,
             buffer: &packed,
             gate_offset: 0,
             up_offset: g.len(),
@@ -1116,6 +1126,16 @@ mod tests {
             assert_eq!(row.len(), 2048);
             assert!(row.iter().all(|v| (v - expected).abs() < 0.01));
         }
+        // Using deliberately cancelling contributions makes a changed
+        // reduction order observable even with identical expert weights.
+        let mut ranked = [task(0, 1e9), task(0, -1e9), task(0, 0.5)];
+        for (rank, t) in ranked.iter_mut().enumerate() {
+            t.rank = rank;
+        }
+        let expected = recover_moe(xs, &ranked, None)?;
+        assert!(expected[0][0].abs() > 0.1);
+        ranked.reverse();
+        assert_eq!(expected, recover_moe(xs, &ranked, None)?);
         let mut bad = task(0, 1.);
         bad.down_offset = usize::MAX;
         assert!(fused_or_recover(xs, &[bad], None).is_err());
