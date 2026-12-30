@@ -636,6 +636,83 @@ inline void k_group(device const uchar *weights, device const char *activation,
     }
 }
 
+// Qwen4 width-specialized single-token projection. All eight Q4_K
+// blocks in a row use the same activation lanes and scale-byte indices.
+// A lane sums eight 4-bit * Q8 products, bounded by 8*15*128 < 32768.
+template<uint R>
+inline void q4_dense(device const uchar *weights, device const char *activation,
+                     device const float *scales, device float *out, constant Params &p,
+                     uint tid, uint lane) {
+    uint first = (tid >> 5) * R;
+    uint g = lane >> 2;
+    uint off = g & 3u;
+    uint shift = (g & 1u) * 4u;
+    uint col = 16 + (g >> 1) * 32 + (lane & 3u) * 8;
+    device const uchar *base = weights + p.offset + first * 1152;
+    float totals[R] = {};
+    #pragma unroll 2
+    for (uint i = 0; i < 8; ++i) {
+        uint2 xv = *(device const uint2 *)(activation + i * 256 + 8 * lane);
+        short4 x0 = short4(as_type<char4>(xv.x)), x1 = short4(as_type<char4>(xv.y));
+        int sum = sum8(x0, x1);
+        float sc = scales[i];
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            device const uchar *b = base + r * 1152 + 144 * i;
+            uint lo = b[4 + off], hi = b[8 + off], ext = b[12 + off];
+            int scale = int(g < 4 ? lo & 63u : (ext & 15u) | ((lo >> 6) << 4));
+            int bias = int(g < 4 ? hi & 63u : (ext >> 4) | ((hi >> 6) << 4));
+            uint2 q = (uint2(*(device const packed_uint2 *)(b + col)) >> shift) & 0x0F0F0F0Fu;
+            short4 s = short4(as_type<uchar4>(q.x)) * x0 + short4(as_type<uchar4>(q.y)) * x1;
+            short2 pair = s.xy + s.zw;
+            int a = int(pair.x + pair.y) * scale;
+            float2 dm = float2(*(device const half2 *)b) * sc;
+            totals[r] = fma(dm.x, float(a), fma(-dm.y, float(sum * bias), totals[r]));
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        float y = simd_sum(totals[r]);
+        if (lane == 0) out[first+r] = y;
+    }
+}
+
+kernel void pmoe_q4_dense_1(
+    device const uchar *weights [[buffer(0)]],
+    device const char *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    q4_dense<1>(weights, activation, scales, out, p, tid, uint(simdLane));
+}
+
+kernel void pmoe_q4_dense_2(
+    device const uchar *weights [[buffer(0)]],
+    device const char *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    q4_dense<2>(weights, activation, scales, out, p, tid, uint(simdLane));
+}
+
+kernel void pmoe_q4_dense_4(
+    device const uchar *weights [[buffer(0)]],
+    device const char *activation [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant Params &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    q4_dense<4>(weights, activation, scales, out, p, tid, uint(simdLane));
+}
+
 kernel void pmoe_q4k_1(
     device const uchar *weights [[buffer(0)]],
     device const char *activation [[buffer(1)]],

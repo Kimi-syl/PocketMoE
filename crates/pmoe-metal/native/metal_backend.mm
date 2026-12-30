@@ -84,7 +84,7 @@ id<MTLCommandQueue> queue;
 id<MTLComputePipelineState> psoF32_1row, psoF32_1, psoF32_n;
 id<MTLComputePipelineState> psoBF16_1row, psoBF16_1, psoBF16_n;
 id<MTLComputePipelineState> psoQ8_1row, psoQ8_1, psoQ8_n;
-id<MTLComputePipelineState> psoQ4K_1, psoQ4K_n;
+id<MTLComputePipelineState> psoQ4K_1, psoQ4K_n, psoDense[3];
 id<MTLComputePipelineState> psoQ5K_1, psoQ5K_n;
 id<MTLComputePipelineState> psoIQ1M_1, psoIQ1M_n;
 id<MTLComputePipelineState> psoIQ1S_1, psoIQ1S_n;
@@ -159,7 +159,7 @@ void encodeProjection(
     id<MTLBuffer> actBuf, size_t actOff,
     id<MTLBuffer> scaleBuf, size_t scaleOff,
     id<MTLBuffer> outBuf, size_t outOff,
-    const Params &p)
+    const Params &p, uint32_t kernel = 0)
 {
     id<MTLComputePipelineState> pso = nil;
     size_t rowsPerSg = 1;
@@ -180,6 +180,11 @@ void encodeProjection(
             rowsPerSg = single ? (smallRows ? 1 : 4) : 2;
             break;
         case 12:
+            if (kernel && kernel <= 3 && single && p.cols == 2048 && p.rows % 4 == 0) {
+                pso = psoDense[kernel - 1];
+                rowsPerSg = size_t(1) << (kernel - 1);
+                break;
+            }
             pso = (single && p.rows > 260) ? psoQ4K_1 : psoQ4K_n;
             rowsPerSg = (single && p.rows > 260) ? 4 : 2;
             break;
@@ -246,6 +251,11 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoQ8_n      = makePso(lib, @"pmoe_q8_0_n");
         psoQ4K_1     = makePso(lib, @"pmoe_q4k_1");
         psoQ4K_n     = makePso(lib, @"pmoe_q4k_n");
+#if TARGET_OS_OSX
+        psoDense[0] = makePso(lib, @"pmoe_q4_dense_1");
+        psoDense[1] = makePso(lib, @"pmoe_q4_dense_2");
+        psoDense[2] = makePso(lib, @"pmoe_q4_dense_4");
+#endif
         psoQ5K_1     = makePso(lib, @"pmoe_q5k_1");
         psoQ5K_n     = makePso(lib, @"pmoe_q5k_n");
         psoIQ1M_1    = makePso(lib, @"pmoe_iq1m_1");
@@ -328,7 +338,8 @@ extern "C" void pm_gpu_free(void *handle) {
     @autoreleasepool { id<MTLBuffer> release = (__bridge_transfer id<MTLBuffer>)handle; (void)release; }
 }
 
-extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
+extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns, uint32_t kernel) {
+    if (kernel && (kernel > 3 || !psoDense[kernel-1])) return false;
     @autoreleasepool {
         lastError[0] = 0;
         std::lock_guard<std::mutex> guard(lock);
@@ -374,7 +385,7 @@ extern "C" bool pm_gpu_batch(const Job *jobs, size_t count, uint64_t *ns) {
                 j.kind, j.rows, j.cols, j.stride, j.offset, uint32_t(remaining + 1),
                 qStep, uint32_t(align256(dBytes) / 4), uint32_t(align256(oBytes) / 4)
             };
-            encodeProjection(encoder, weights, activation, qCursor, scales, dCursor, output, oCursor, p);
+            encodeProjection(encoder, weights, activation, qCursor, scales, dCursor, output, oCursor, p, kernel);
             qCursor += align256(qBytes);
             dCursor += align256(dBytes);
             oCursor += align256(oBytes);
