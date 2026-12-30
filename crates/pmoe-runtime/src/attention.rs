@@ -235,11 +235,12 @@ impl Qsa {
                 let mut value = [0.; 256];
                 for &t in &visible {
                     let key = seq.kv(slot, t, pair / 4, false);
+                    let scores = inputs[0].kv_scores(&inputs[1], key);
                     Kind::Q4_0
                         .decode(seq.kv(slot, t, pair / 4, true), &mut value)
                         .unwrap();
                     for (j, out) in outputs.chunks_exact_mut(256).enumerate() {
-                        let score = inputs[j].dot(key) / 16.;
+                        let score = scores[j] / 16.;
                         if score > peaks[j] {
                             let factor = (peaks[j] - score).exp();
                             for a in &mut *out {

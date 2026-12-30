@@ -34,6 +34,14 @@ fn dot_preserves_scalar_rounding() {
                     }
                 }
                 let a = Input::new(kind, &x);
+                if kind == Kind::Q4_0 && size == 256 {
+                    let other: Vec<_> = x.iter().rev().copied().collect();
+                    let b = Input::new(kind, &other);
+                    assert_eq!(
+                        a.kv_scores(&b, &row).map(f32::to_bits),
+                        [a.portable(&row), b.portable(&row)].map(f32::to_bits)
+                    );
+                }
                 assert_eq!(
                     a.dot(&row).to_bits(),
                     a.portable(&row).to_bits(),

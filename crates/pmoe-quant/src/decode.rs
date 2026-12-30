@@ -198,15 +198,19 @@ impl Kind {
                         out[i] = d * b[i + 2] as i8 as f32;
                     }
                 }
-                IQ4NL | Q4_0 => {
+                Q4_0 => {
+                    let d = fp(b, 0);
+                    let (low, high) = out.split_at_mut(16);
+                    for (i, &v) in b[2..18].iter().enumerate() {
+                        low[i] = d * ((v & 15) as f32 - 8.);
+                        high[i] = d * ((v >> 4) as f32 - 8.);
+                    }
+                }
+                IQ4NL => {
                     let d = fp(b, 0);
                     for i in 0..32 {
                         let v = (b[2 + i % 16] >> (4 * (i / 16))) & 15;
-                        out[i] = d * if self == Q4_0 {
-                            v as f32 - 8.0
-                        } else {
-                            NL[v as usize] as f32
-                        };
+                        out[i] = d * NL[v as usize] as f32;
                     }
                 }
                 Q4K | Q5K => {
@@ -317,6 +321,27 @@ impl<'a> Input<'a> {
         }
         input
     }
+    /// Pair of neighboring queries sharing one 256-wide, Q4_0 cached key.
+    pub fn kv_scores(&self, other: &Self, row: &[u8]) -> [f32; 2] {
+        assert!(
+            self.kind == Q4_0
+                && other.kind == Q4_0
+                && self.quant.len() == 256
+                && other.quant.len() == 256
+                && row.len() == 144
+        );
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: eight complete blocks of Q4_0 and 256 inputs per head.
+            return unsafe { x86::dot_q4([self, other], row) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: the target checks above cover both SIMD and all slices.
+            return unsafe { arm::dot_q4_pair([self, other], row) };
+        }
+        [self.dot(row), other.dot(row)]
+    }
     pub fn dot(&self, row: &[u8]) -> f32 {
         let (q, n) = self.kind.block();
         assert!(self.x.len().is_multiple_of(q) && row.len() == self.x.len() / q * n);
@@ -328,7 +353,7 @@ impl<'a> Input<'a> {
                     Q4K => return x86::dot_k::<false>(self, row),
                     Q5K => return x86::dot_k::<true>(self, row),
                     Q8_0 => return x86::dot_q8(self, row),
-                    Q4_0 => return x86::dot_q4(self, row),
+                    Q4_0 => return x86::dot_q4([self], row)[0],
                     IQ1M => return x86::dot_iq::<true>(self, row),
                     IQ1S | IQ2XXS | IQ2XS | IQ2S => return x86::dot_iq::<false>(self, row),
                     _ => {}
@@ -340,6 +365,8 @@ impl<'a> Input<'a> {
             // SAFETY: runtime NEON check above and exact block counts.
             unsafe {
                 match self.kind {
+                    Q4K => return arm::dot_k::<false>(self, row),
+                    Q5K => return arm::dot_k::<true>(self, row),
                     Q8_0 => return arm::dot_q8(self, row),
                     Q4_0 => return arm::dot_q4(self, row),
                     IQ1M => return arm::dot_iq::<true>(self, row),

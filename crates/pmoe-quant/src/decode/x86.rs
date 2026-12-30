@@ -4,34 +4,29 @@ use super::*;
 use std::arch::x86_64::*;
 
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn dot_q4(a: &Input<'_>, row: &[u8]) -> f32 {
-    let mut sum = 0.;
-    for (i, (w, x)) in row
-        .chunks_exact(18)
-        .zip(a.quant.chunks_exact(32))
-        .enumerate()
-    {
-        // SAFETY: the block contains 16 packed bytes after its scale,
-        // paired with exactly 32 signed activation bytes.
-        let (p, x) = unsafe {
-            (
-                _mm_loadu_si128(w.as_ptr().add(2).cast()),
-                _mm256_loadu_si256(x.as_ptr().cast()),
-            )
-        };
+pub(super) unsafe fn dot_q4<const N: usize>(inputs: [&Input<'_>; N], row: &[u8]) -> [f32; N] {
+    let mut sums = [0.; N];
+    for (i, w) in row.chunks_exact(18).enumerate() {
+        // SAFETY: each block has 16 packed bytes after its fp16 scale.
+        let p = unsafe { _mm_loadu_si128(w.as_ptr().add(2).cast()) };
         let v = _mm256_set_m128i(_mm_srli_epi16::<4>(p), p);
         let w4 = _mm256_sub_epi8(
             _mm256_and_si256(v, _mm256_set1_epi8(15)),
             _mm256_set1_epi8(8),
         );
-        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(w4, x));
-        let z = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
-        let z = _mm_add_epi32(_mm256_castsi256_si128(z), _mm256_extracti128_si256::<1>(z));
-        let z = _mm_hadd_epi32(z, z);
-        let z = _mm_cvtsi128_si32(_mm_hadd_epi32(z, z));
-        sum += z as f32 * fp(w, 0) * a.scales[i];
+        let d = fp(w, 0);
+        for (a, sum) in inputs.iter().zip(&mut sums) {
+            // SAFETY: dot and kv_scores checked the quantized row lengths.
+            let x = unsafe { _mm256_loadu_si256(a.quant.as_ptr().add(32 * i).cast()) };
+            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(w4, x));
+            let z = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+            let z = _mm_add_epi32(_mm256_castsi256_si128(z), _mm256_extracti128_si256::<1>(z));
+            let z = _mm_hadd_epi32(z, z);
+            let z = _mm_cvtsi128_si32(_mm_hadd_epi32(z, z));
+            *sum += z as f32 * d * a.scales[i];
+        }
     }
-    sum
+    sums
 }
 
 #[target_feature(enable = "avx2")]
