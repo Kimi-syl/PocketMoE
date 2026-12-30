@@ -167,6 +167,16 @@ pub struct Ring {
     tick: u64,
     planes: Arc<Vec<[Tensor; 3]>>,
     packed: bool,
+    // Online prerouter (Edge0-style routing prediction, learned on device
+    // instead of trained offline): cooc[(layer * experts + cur) * experts
+    // + next] counts how often expert `next` at layer+1 followed expert
+    // `cur` at layer in single-token decode. Saturating u8 with periodic
+    // halving keeps it at ~2.6 MiB for 40 layers x 256 experts and lets
+    // stale phase-shift patterns fade.
+    experts: usize,
+    cooc: Vec<u8>,
+    cooc_updates: Vec<u32>,
+    pending: Vec<Vec<usize>>,
 }
 fn fill(file: &File, p: &[Tensor; 3], idx: usize, packed: bool, bytes: &mut [u8]) -> Result<()> {
     if packed {
@@ -229,7 +239,13 @@ impl Ring {
         }
         let ghost_step = planes.iter().map(|p| vec![0u64; p[0].planes()]).collect();
         let ghost_hits = planes.iter().map(|p| vec![0u16; p[0].planes()]).collect();
+        let experts = planes.iter().map(|p| p[0].planes()).max().unwrap_or(0);
+        let pairs = layers.saturating_sub(1);
         Ok(Self {
+            experts,
+            cooc: vec![0; pairs * experts * experts],
+            cooc_updates: vec![0; pairs],
+            pending: vec![Vec::new(); layers],
             queue: Some(queue),
             workers,
             capacity,
@@ -352,6 +368,108 @@ impl Ring {
         }
         self.lookahead[key.0].queued.push(key.1);
         Ok(true)
+    }
+    /// Record the experts actually selected at `layer` for one token.
+    /// Only single-token selections (<= 8 experts) train the prerouter:
+    /// batch unique sets mix several tokens and would teach noise.
+    /// Observing layer 0 starts a new token and drops stale pending state.
+    pub fn observe_experts(&mut self, layer: usize, ids: &[usize]) {
+        if layer >= self.pending.len() || ids.iter().any(|&id| id >= self.experts) {
+            return;
+        }
+        if ids.len() > 8 {
+            // Batch visit: do not train, and do not let a stale single-token
+            // pending set steer this batch's prefetch ranking.
+            if layer == 0 {
+                for p in &mut self.pending {
+                    p.clear();
+                }
+            } else {
+                self.pending[layer - 1].clear();
+                self.pending[layer].clear();
+            }
+            return;
+        }
+        if layer == 0 {
+            for p in &mut self.pending {
+                p.clear();
+            }
+        } else if !self.pending[layer - 1].is_empty() {
+            let pair = layer - 1;
+            let e = self.experts;
+            let base = pair * e * e;
+            let prev = std::mem::take(&mut self.pending[pair]);
+            for &cur in &prev {
+                for &next in ids {
+                    let cell = &mut self.cooc[base + cur * e + next];
+                    *cell = cell.saturating_add(1);
+                }
+            }
+            self.cooc_updates[pair] += 1;
+            if self.cooc_updates[pair] >= 1024 {
+                self.cooc_updates[pair] = 0;
+                for cell in &mut self.cooc[base..base + e * e] {
+                    *cell >>= 1;
+                }
+            }
+        }
+        self.pending[layer] = ids.to_vec();
+    }
+    /// Rank next-layer prefetch candidates. Score combines the aggregated
+    /// router probability across the batch (frequency and confidence, not
+    /// first-token order) with the learned co-occurrence bonus from the
+    /// current layer's selected experts. Candidates outside the router
+    /// top set can surface via co-occurrence alone. Issuance order matters:
+    /// the adaptive lookahead limit truncates from the tail.
+    pub fn rank_prefetch(&self, layer: usize, logits: &[Vec<f32>], limit: usize) -> Vec<usize> {
+        if layer == 0 || layer >= self.pending.len() || limit == 0 || self.experts == 0 {
+            return Vec::new();
+        }
+        let mut scores = vec![0f32; self.experts];
+        for row in logits {
+            let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if !peak.is_finite() {
+                continue;
+            }
+            let mut sum = 0f64;
+            for &v in row.iter().take(self.experts) {
+                sum += (v - peak).exp() as f64;
+            }
+            if sum <= 0.0 {
+                continue;
+            }
+            for (score, &v) in scores.iter_mut().zip(row) {
+                *score += ((v - peak).exp() as f64 / sum) as f32;
+            }
+        }
+        // Normalise by batch size so the co-occurrence weight is comparable
+        // for single-token decode and verify batches.
+        if !logits.is_empty() {
+            for score in &mut scores {
+                *score /= logits.len() as f32;
+            }
+        }
+        let prev = &self.pending[layer - 1];
+        if !prev.is_empty() && prev.len() <= 8 {
+            let e = self.experts;
+            let base = (layer - 1) * e * e;
+            // Bonus saturates with evidence: count/(count+8) averaged over
+            // the current experts, weighted above a typical top router
+            // probability only when the pattern is well established.
+            const BETA: f32 = 0.35;
+            for (next, score) in scores.iter_mut().enumerate() {
+                let mut bonus = 0f32;
+                for &cur in prev {
+                    let count = self.cooc[base + cur * e + next] as f32;
+                    bonus += count / (count + 8.0);
+                }
+                *score += BETA * bonus / prev.len() as f32;
+            }
+        }
+        let mut ranked: Vec<usize> = (0..self.experts).collect();
+        ranked.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        ranked.truncate(limit);
+        ranked
     }
     fn eviction_score(&self, key: Key, e: &Entry, quota: usize) -> u64 {
         if e.predicted {
@@ -564,6 +682,93 @@ mod tests {
         state.advance();
         assert_eq!(state.limit, None);
     }
+    #[test]
+    fn prerouter_cold_start_matches_router_and_learns_cooccurrence() {
+        let mut ring = sample_ring(64, 4);
+        // Router strongly prefers experts 10..18 at layer 1; expert 200 is
+        // ranked far below the prefetch width.
+        let mut logits = vec![0f32; 256];
+        for (i, v) in logits.iter_mut().enumerate().take(18).skip(10) {
+            *v = 4.0 - (i - 10) as f32 * 0.1;
+        }
+        let cold = ring.rank_prefetch(1, std::slice::from_ref(&logits), 8);
+        assert_eq!(cold, (10..18).collect::<Vec<_>>());
+        // Teach: layer 0 experts {1,2} are always followed by layer 1
+        // expert 200 (the transform between layers hides this from the
+        // next router applied to the current hidden state).
+        for _ in 0..40 {
+            ring.observe_experts(0, &[1, 2]);
+            ring.observe_experts(1, &[200, 11, 12]);
+        }
+        ring.observe_experts(0, &[1, 2]);
+        let ranked = ring.rank_prefetch(1, std::slice::from_ref(&logits), 8);
+        // 11/12 are both learned and router-preferred, so they lead; 200
+        // surfaces from below the router width into the issued set.
+        assert!(
+            ranked
+                .iter()
+                .position(|&id| id == 200)
+                .is_some_and(|p| p < 3),
+            "learned expert must surface: {ranked:?}"
+        );
+        assert!(ranked.contains(&10) && !ranked.contains(&17));
+        // A different current set gets no bonus for 200.
+        ring.observe_experts(0, &[50, 51]);
+        let other = ring.rank_prefetch(1, std::slice::from_ref(&logits), 8);
+        assert!(!other.contains(&200));
+    }
+    #[test]
+    fn prerouter_batch_aggregation_beats_first_token_order() {
+        let ring = sample_ring(64, 4);
+        // Token A prefers 10, tokens B/C/D prefer 20. First-token order
+        // would issue 10 first; aggregated probability must rank 20 first.
+        let row = |hot: usize| {
+            let mut v = vec![0f32; 256];
+            v[hot] = 3.0;
+            v
+        };
+        let ranked = ring.rank_prefetch(1, &[row(10), row(20), row(20), row(20)], 4);
+        assert_eq!(ranked[0], 20);
+    }
+    #[test]
+    fn prerouter_usefulness_simulation() {
+        // Synthetic decode: next-layer truth is a fixed function of the
+        // current experts plus router-visible experts. Measure how many of
+        // the 8 issued prefetches are actually demanded, router-only vs
+        // learned, after warmup.
+        let mut ring = sample_ring(64, 4);
+        let truth = |cur: &[usize]| -> Vec<usize> {
+            let mut t: Vec<usize> = cur.iter().map(|&c| (c * 37 + 11) % 256).collect();
+            t.extend([10, 11, 12, 13]);
+            t.truncate(8);
+            t
+        };
+        let mut logits = vec![0f32; 256];
+        for (i, v) in logits.iter_mut().enumerate().take(18).skip(10) {
+            *v = 4.0 - (i - 10) as f32 * 0.1;
+        }
+        let (mut cold_useful, mut learned_useful, mut issued) = (0usize, 0usize, 0usize);
+        for step in 0..200usize {
+            let cur: Vec<usize> = (0..4).map(|k| (step * 13 + k * 29) % 64).collect();
+            let want = truth(&cur);
+            if step < 100 {
+                ring.observe_experts(0, &cur);
+                ring.observe_experts(1, &want);
+            } else {
+                let cold: Vec<usize> = (10..18).collect();
+                ring.observe_experts(0, &cur);
+                let ranked = ring.rank_prefetch(1, std::slice::from_ref(&logits), 8);
+                cold_useful += cold.iter().filter(|id| want.contains(id)).count();
+                learned_useful += ranked.iter().filter(|id| want.contains(id)).count();
+                issued += 8;
+                ring.observe_experts(1, &want);
+            }
+        }
+        assert!(
+            learned_useful > cold_useful,
+            "learned {learned_useful} vs router-only {cold_useful} of {issued}"
+        );
+    }
     fn sample_ring(capacity: usize, layers: usize) -> Ring {
         Ring {
             queue: None,
@@ -582,6 +787,10 @@ mod tests {
             tick: 0,
             planes: Arc::new(vec![]),
             packed: false,
+            experts: 256,
+            cooc: vec![0; layers.saturating_sub(1) * 256 * 256],
+            cooc_updates: vec![0; layers.saturating_sub(1)],
+            pending: vec![Vec::new(); layers],
         }
     }
     fn make_slot() -> Arc<Slot> {
