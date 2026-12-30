@@ -78,6 +78,11 @@ struct ReduceParams { uint32_t tokens, rows, downStride, hasShared, sharedOffset
 struct MixerNormParams { uint32_t tokens, qStep, dStep; };
 struct MixerSiluParams { uint32_t tokens, zStride, qStep, dStep, block32, hasInject; };
 struct MixerCombineParams { uint32_t tokens, gateStride, need256, need32; };
+struct DraftParams { uint32_t tokens, pos, ctx; };
+struct DraftSpec {
+    const float *gamma_attn, *gamma_ffn, *gamma_q, *gamma_k, *base_attn, *base_ffn;
+    void *attn_proj, *q, *k, *v, *out, *ffn_proj, *gate, *up, *down;
+};
 
 id<MTLDevice> device;
 id<MTLCommandQueue> queue;
@@ -96,12 +101,15 @@ id<MTLComputePipelineState> psoPools, psoSparseScores, psoSparseValues, psoSpars
 id<MTLComputePipelineState> psoSwiGlu, psoReduce, psoQuant, psoResidual, psoResidualSave;
 id<MTLComputePipelineState> psoMixNorm, psoMixSilu, psoMixCombine, psoMixCombineQuant;
 id<MTLComputePipelineState> psoDeltaConv, psoDeltaRecur, psoDeltaGate;
+id<MTLComputePipelineState> psoDraftNorm, psoDraftConvIn, psoDraftConvOut, psoDraftRope, psoDraftAttn, psoDraftSwiGlu;
 
 id<MTLBuffer> grids, activation, scales, output;
 id<MTLBuffer> moeGate, moeMidQ, moeMidD, moeDown;
 id<MTLBuffer> mixIn, mixNorm, moeMeta;
 id<MTLBuffer> ffnQ256, ffnD256, ffnQ32, ffnD32;
 id<MTLBuffer> deltaQkvz, deltaBa, deltaConv, deltaFactors, deltaMid, deltaInject, dummyTape, moePostHs;
+id<MTLBuffer> draftH, draftX, draftY, draftHidden, draftQ, draftK, draftV, draftCoeff;
+id<MTLBuffer> draftGate, draftUp, draftQA, draftDA, draftCtx, draftGA, draftGF, draftGQ, draftGK, draftBA, draftBF;
 // Activations left valid by the previous chained command. The residual stays
 // in mixIn; the final MoE input stays quantized for both supported block sizes.
 bool residualResident = false, ffnResident = false;
@@ -282,6 +290,12 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         psoSparseScores = makePso(lib, @"pmoe_sparse_scores");
         psoSparseValues = makePso(lib, @"pmoe_sparse_values");
         psoSparseMerge = makePso(lib, @"pmoe_sparse_merge");
+        psoDraftNorm = makePso(lib, @"draft_norm_quant");
+        psoDraftConvIn = makePso(lib, @"draft_conv_input");
+        psoDraftConvOut = makePso(lib, @"draft_conv_residual");
+        psoDraftRope = makePso(lib, @"draft_norm_rope");
+        psoDraftAttn = makePso(lib, @"draft_attention");
+        psoDraftSwiGlu = makePso(lib, @"draft_swiglu_quant");
         if (!psoF32_1row || !psoF32_1 || !psoF32_n ||
             !psoBF16_1row || !psoBF16_1 || !psoBF16_n ||
             !psoQ8_1row || !psoQ8_1 || !psoQ8_n ||
@@ -290,7 +304,9 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
             !psoIQ2XXS_1 || !psoIQ2XXS_n || !psoIQ2XS_1 || !psoIQ2XS_n || !psoIQ2S_1 || !psoIQ2S_n ||
             !psoQuant || !psoResidual || !psoResidualSave || !psoSwiGlu || !psoReduce ||
             !psoMixNorm || !psoMixSilu || !psoMixCombine || !psoMixCombineQuant ||
-            !psoDeltaConv || !psoDeltaRecur || !psoDeltaGate) {
+            !psoDeltaConv || !psoDeltaRecur || !psoDeltaGate ||
+            !psoDraftNorm || !psoDraftConvIn || !psoDraftConvOut ||
+            !psoDraftRope || !psoDraftAttn || !psoDraftSwiGlu) {
             return false;
         }
         queue = [device newCommandQueue];
@@ -318,11 +334,36 @@ extern "C" bool pm_gpu_init(const int8_t *bytes, size_t size) {
         deltaInject = [device newBufferWithLength:8 * 4 * sizeof(float) options:MTLResourceStorageModePrivate];
         dummyTape = [device newBufferWithLength:256 options:MTLResourceStorageModePrivate];
         moePostHs  = [device newBufferWithLength:8 * 8192 * sizeof(float) options:MTLResourceStorageModeShared];
+        auto draftBuf = [&](size_t bytes) {
+            return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        };
+        draftH       = draftBuf(8 * 2048 * sizeof(float));
+        draftX       = draftBuf(8 * 2048 * sizeof(float));
+        draftY       = draftBuf(8 * 2048 * sizeof(float));
+        draftHidden  = draftBuf(8 * 2048 * sizeof(float));
+        draftQ       = draftBuf(8 * 2048 * sizeof(float));
+        draftK       = draftBuf(8 * 256 * sizeof(float));
+        draftV       = draftBuf(8 * 256 * sizeof(float));
+        draftCoeff   = draftBuf(8 * 512 * sizeof(float));
+        draftGate    = draftBuf(8 * 6144 * sizeof(float));
+        draftUp      = draftBuf(8 * 6144 * sizeof(float));
+        draftQA      = draftBuf(8 * 6144);
+        draftDA      = draftBuf(8 * 192 * sizeof(float));
+        draftCtx     = draftBuf(2048 * 512 * sizeof(float));
+        draftGA      = draftBuf(2048 * sizeof(float));
+        draftGF      = draftBuf(2048 * sizeof(float));
+        draftGQ      = draftBuf(128 * sizeof(float));
+        draftGK      = draftBuf(128 * sizeof(float));
+        draftBA      = draftBuf(8192 * sizeof(float));
+        draftBF      = draftBuf(8192 * sizeof(float));
         return queue && grids && activation && scales && output &&
                moeGate && moeMidQ && moeMidD && moeDown &&
                mixIn && mixNorm && moeMeta &&
                ffnQ256 && ffnD256 && ffnQ32 && ffnD32 &&
-               deltaQkvz && deltaBa && deltaConv && deltaFactors && deltaMid && deltaInject && dummyTape && moePostHs;
+               deltaQkvz && deltaBa && deltaConv && deltaFactors && deltaMid && deltaInject && dummyTape && moePostHs &&
+               draftH && draftX && draftY && draftHidden && draftQ && draftK && draftV && draftCoeff &&
+               draftGate && draftUp && draftQA && draftDA && draftCtx && draftGA && draftGF &&
+               draftGQ && draftGK && draftBA && draftBF;
     }
 }
 
@@ -1458,3 +1499,173 @@ extern "C" bool pm_gpu_pools(const uint8_t *keys, size_t span, const float *quer
         return true;
     }
 }
+
+// One DFlash2 draft block: Q8_0 projections, convolution mixes, RMSNorm/RoPE,
+// causal sliding-window attention and SwiGLU in a single Metal command.
+extern "C" bool pm_gpu_draft_block(const DraftSpec *spec, float *h, size_t tokens, size_t pos,
+                                   const float *context, size_t ctxCount, uint64_t *ns) {
+    @autoreleasepool {
+        lastError[0] = 0;
+        std::lock_guard<std::mutex> guard(lock);
+        if (!spec || !h || !ns || !tokens || tokens > 8 || ctxCount > 2048 ||
+            !spec->gamma_attn || !spec->gamma_ffn || !spec->gamma_q || !spec->gamma_k ||
+            !spec->base_attn || !spec->base_ffn || (ctxCount && !context)) return false;
+        void *weights[9] = {spec->attn_proj, spec->q, spec->k, spec->v, spec->out,
+                            spec->ffn_proj, spec->gate, spec->up, spec->down};
+        struct { void *handle; size_t bytes; } required[9] = {
+            {weights[0], size_t(512) * 2176},
+            {weights[1], size_t(2048) * 2176},
+            {weights[2], size_t(256) * 2176},
+            {weights[3], size_t(256) * 2176},
+            {weights[4], size_t(2048) * 2176},
+            {weights[5], size_t(512) * 2176},
+            {weights[6], size_t(6144) * 2176},
+            {weights[7], size_t(6144) * 2176},
+            {weights[8], size_t(2048) * 6528},
+        };
+        for (const auto &w : required) {
+            id<MTLBuffer> buf = (__bridge id<MTLBuffer>)w.handle;
+            if (!buf || buf.length < w.bytes) return false;
+        }
+        std::memcpy(draftGA.contents, spec->gamma_attn, 2048 * sizeof(float));
+        std::memcpy(draftGF.contents, spec->gamma_ffn, 2048 * sizeof(float));
+        std::memcpy(draftGQ.contents, spec->gamma_q, 128 * sizeof(float));
+        std::memcpy(draftGK.contents, spec->gamma_k, 128 * sizeof(float));
+        std::memcpy(draftBA.contents, spec->base_attn, 8192 * sizeof(float));
+        std::memcpy(draftBF.contents, spec->base_ffn, 8192 * sizeof(float));
+        std::memcpy(draftH.contents, h, tokens * 2048 * sizeof(float));
+        if (ctxCount) std::memcpy(draftCtx.contents, context, ctxCount * 512 * sizeof(float));
+
+        DraftParams dp = { uint32_t(tokens), uint32_t(pos), uint32_t(ctxCount) };
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e =
+            [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!e) return false;
+        auto launch = [&](size_t threads) {
+            [e dispatchThreads:MTLSizeMake(threads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(std::min<size_t>(128, threads), 1, 1)];
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        auto normQuant = [&](id<MTLBuffer> gamma) {
+            [e setComputePipelineState:psoDraftNorm];
+            [e setBuffer:draftH offset:0 atIndex:0];
+            [e setBuffer:gamma offset:0 atIndex:1];
+            [e setBuffer:draftX offset:0 atIndex:2];
+            [e setBuffer:draftQA offset:0 atIndex:3];
+            [e setBuffer:draftDA offset:0 atIndex:4];
+            [e setBytes:&dp length:sizeof(dp) atIndex:5];
+            launch(tokens * 32);
+        };
+        auto quantize = [&](id<MTLBuffer> src, uint32_t cols) {
+            uint32_t block = 32;
+            [e setComputePipelineState:psoQuant];
+            [e setBuffer:src offset:0 atIndex:0];
+            [e setBuffer:draftQA offset:0 atIndex:1];
+            [e setBuffer:draftDA offset:0 atIndex:2];
+            [e setBytes:&block length:sizeof(block) atIndex:3];
+            launch(tokens * cols);
+        };
+        auto project = [&](void *handle, uint32_t rows, uint32_t cols, id<MTLBuffer> out) {
+            id<MTLBuffer> w = (__bridge id<MTLBuffer>)handle;
+            for (size_t t0 = 0; t0 < tokens; t0 += 4) {
+                uint32_t c = uint32_t(std::min<size_t>(4, tokens - t0));
+                bool single = (c == 1);
+                bool small = single && rows <= 512;
+                id<MTLComputePipelineState> pso = single
+                    ? (small ? psoQ8_1row : psoQ8_1) : psoQ8_n;
+                size_t rowsPerSg = single ? (small ? 1 : 4) : 2;
+                Params p = {8u, rows, cols, (cols / 32) * 34, 0u, c, cols, cols / 32, rows};
+                [e setComputePipelineState:pso];
+                [e setBuffer:w offset:0 atIndex:0];
+                [e setBuffer:draftQA offset:t0 * cols atIndex:1];
+                [e setBuffer:draftDA offset:t0 * (cols / 32) * sizeof(float) atIndex:2];
+                [e setBuffer:out offset:t0 * rows * sizeof(float) atIndex:3];
+                [e setBytes:&p length:sizeof(p) atIndex:5];
+                size_t groups = (size_t(rows) + rowsPerSg - 1) / rowsPerSg;
+                size_t threads = groups * 32;
+                [e dispatchThreads:MTLSizeMake(threads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(std::min<size_t>(128, threads), 1, 1)];
+            }
+        };
+        auto convInput = [&](id<MTLBuffer> base) {
+            [e setComputePipelineState:psoDraftConvIn];
+            [e setBuffer:draftX offset:0 atIndex:0];
+            [e setBuffer:draftCoeff offset:0 atIndex:1];
+            [e setBuffer:base offset:0 atIndex:2];
+            [e setBuffer:draftY offset:0 atIndex:3];
+            [e setBytes:&dp length:sizeof(dp) atIndex:4];
+            launch(tokens * 2048);
+        };
+        auto convResidual = [&](id<MTLBuffer> base) {
+            [e setComputePipelineState:psoDraftConvOut];
+            [e setBuffer:draftH offset:0 atIndex:0];
+            [e setBuffer:draftHidden offset:0 atIndex:1];
+            [e setBuffer:draftCoeff offset:0 atIndex:2];
+            [e setBuffer:base offset:0 atIndex:3];
+            [e setBytes:&dp length:sizeof(dp) atIndex:4];
+            launch(tokens * 2048);
+        };
+
+        // Attention half: norm+Q8 -> conv coefficients -> dynamic mix -> QKV -> attention -> output.
+        normQuant(draftGA);
+        project(spec->attn_proj, 512, 2048, draftCoeff);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        convInput(draftBA);
+        quantize(draftY, 2048);
+        project(spec->q, 2048, 2048, draftQ);
+        project(spec->k, 256, 2048, draftK);
+        project(spec->v, 256, 2048, draftV);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [e setComputePipelineState:psoDraftRope];
+        [e setBuffer:draftQ offset:0 atIndex:0];
+        [e setBuffer:draftK offset:0 atIndex:1];
+        [e setBuffer:draftGQ offset:0 atIndex:2];
+        [e setBuffer:draftGK offset:0 atIndex:3];
+        [e setBytes:&dp length:sizeof(dp) atIndex:4];
+        launch(tokens * 18 * 32);
+
+        [e setComputePipelineState:psoDraftAttn];
+        [e setBuffer:draftQ offset:0 atIndex:0];
+        [e setBuffer:draftK offset:0 atIndex:1];
+        [e setBuffer:draftV offset:0 atIndex:2];
+        [e setBuffer:draftCtx offset:0 atIndex:3];
+        [e setBuffer:draftX offset:0 atIndex:4];
+        [e setBytes:&dp length:sizeof(dp) atIndex:5];
+        launch(tokens * 16 * 32);
+
+        quantize(draftX, 2048);
+        project(spec->out, 2048, 2048, draftHidden);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        convResidual(draftBA);
+
+        // FFN half: norm+Q8 -> conv coefficients -> dynamic mix -> FFN -> mix back.
+        normQuant(draftGF);
+        project(spec->ffn_proj, 512, 2048, draftCoeff);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        convInput(draftBF);
+        quantize(draftY, 2048);
+        project(spec->gate, 6144, 2048, draftGate);
+        project(spec->up, 6144, 2048, draftUp);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [e setComputePipelineState:psoDraftSwiGlu];
+        [e setBuffer:draftGate offset:0 atIndex:0];
+        [e setBuffer:draftUp offset:0 atIndex:1];
+        [e setBuffer:draftQA offset:0 atIndex:2];
+        [e setBuffer:draftDA offset:0 atIndex:3];
+        [e setBytes:&dp length:sizeof(dp) atIndex:4];
+        launch(tokens * 192 * 32);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        project(spec->down, 2048, 6144, draftHidden);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        convResidual(draftBF);
+
+        [e endEncoding];
+        if (!finish(command, "DFlash2 draft block", ns)) return false;
+        std::memcpy(h, draftH.contents, tokens * 2048 * sizeof(float));
+        return true;
+    }
+}
+

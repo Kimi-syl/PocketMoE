@@ -633,6 +633,61 @@ impl Mixer<'_> {
     }
 }
 
+/// Static DFlash2 draft block weights and CPU-side norms/convolution bases.
+/// Every matrix is Q8_0 (2048-wide attention, 6144-wide FFN).
+pub struct DraftBlock<'a> {
+    pub gamma_attn: &'a [f32],
+    pub gamma_ffn: &'a [f32],
+    pub gamma_q: &'a [f32],
+    pub gamma_k: &'a [f32],
+    pub base_attn: &'a [f32],
+    pub base_ffn: &'a [f32],
+    pub attn_proj: &'a Buffer,
+    pub q: &'a Buffer,
+    pub k: &'a Buffer,
+    pub v: &'a Buffer,
+    pub out: &'a Buffer,
+    pub ffn_proj: &'a Buffer,
+    pub gate: &'a Buffer,
+    pub up: &'a Buffer,
+    pub down: &'a Buffer,
+}
+
+/// Run one complete DFlash2 draft block, including causal sliding-window
+/// attention over flat `[K(256), V(256)]` context pairs, in one Metal command.
+/// `h` is modified only after the command completes.
+pub fn draft_block(
+    block: &DraftBlock<'_>,
+    h: &mut [f32],
+    tokens: usize,
+    pos: usize,
+    context: &[f32],
+) -> Result<()> {
+    ensure!(
+        can_dispatch()
+            && (1..=8).contains(&tokens)
+            && h.len() == tokens * 2048
+            && block.gamma_attn.len() == 2048
+            && block.gamma_ffn.len() == 2048
+            && block.gamma_q.len() == 128
+            && block.gamma_k.len() == 128
+            && block.base_attn.len() == 8192
+            && block.base_ffn.len() == 8192
+            && context.len().is_multiple_of(512)
+            && context.len() <= 2048 * 512,
+        "invalid Metal DFlash2 draft block dispatch"
+    );
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        measured(|| apple::dispatch_draft_block(block, h, tokens, pos, context))
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        let _ = (block, h, tokens, pos, context);
+        anyhow::bail!("no Metal device")
+    }
+}
+
 /// Fused DeltaNet layer specification: executes attn_mix -> [qkvz, ba] ->
 /// One DeltaNet layer's FP32 matrix followed by three raw convolution rows.
 pub const DELTA_FLOATS: usize = 32 * 128 * 128 + 3 * 8192;

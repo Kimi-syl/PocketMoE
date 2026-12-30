@@ -84,6 +84,24 @@ struct RawMixerSpec {
     up_stride: u32,
 }
 #[repr(C)]
+struct RawDraftSpec {
+    gamma_attn: *const f32,
+    gamma_ffn: *const f32,
+    gamma_q: *const f32,
+    gamma_k: *const f32,
+    base_attn: *const f32,
+    base_ffn: *const f32,
+    attn_proj: *mut c_void,
+    q: *mut c_void,
+    k: *mut c_void,
+    v: *mut c_void,
+    out: *mut c_void,
+    ffn_proj: *mut c_void,
+    gate: *mut c_void,
+    up: *mut c_void,
+    down: *mut c_void,
+}
+#[repr(C)]
 struct RawDeltaSpec {
     attn_mix: RawMixerSpec,
     qkvz_handle: *mut c_void,
@@ -115,6 +133,15 @@ unsafe extern "C" {
         d: *const f32,
         tokens: usize,
         result: *mut f32,
+        ns: *mut u64,
+    ) -> bool;
+    fn pm_gpu_draft_block(
+        spec: *const RawDraftSpec,
+        h: *mut f32,
+        tokens: usize,
+        pos: usize,
+        context: *const f32,
+        ctx_count: usize,
         ns: *mut u64,
     ) -> bool;
     fn pm_gpu_error() -> *const std::ffi::c_char;
@@ -418,6 +445,54 @@ pub(super) fn dispatch(jobs: &[Job<'_>]) -> Result<Vec<Vec<f32>>> {
     );
     GPU_NS.fetch_add(ns, Ordering::Relaxed);
     Ok(result)
+}
+
+pub(super) fn dispatch_draft_block(
+    block: &DraftBlock<'_>,
+    h: &mut [f32],
+    tokens: usize,
+    pos: usize,
+    context: &[f32],
+) -> Result<()> {
+    let spec = RawDraftSpec {
+        gamma_attn: block.gamma_attn.as_ptr(),
+        gamma_ffn: block.gamma_ffn.as_ptr(),
+        gamma_q: block.gamma_q.as_ptr(),
+        gamma_k: block.gamma_k.as_ptr(),
+        base_attn: block.base_attn.as_ptr(),
+        base_ffn: block.base_ffn.as_ptr(),
+        attn_proj: shared_handle(block.attn_proj)?,
+        q: shared_handle(block.q)?,
+        k: shared_handle(block.k)?,
+        v: shared_handle(block.v)?,
+        out: shared_handle(block.out)?,
+        ffn_proj: shared_handle(block.ffn_proj)?,
+        gate: shared_handle(block.gate)?,
+        up: shared_handle(block.up)?,
+        down: shared_handle(block.down)?,
+    };
+    let mut ns = 0u64;
+    ensure!(
+        unsafe {
+            pm_gpu_draft_block(
+                &spec,
+                h.as_mut_ptr(),
+                tokens,
+                pos,
+                if context.is_empty() {
+                    std::ptr::null()
+                } else {
+                    context.as_ptr()
+                },
+                context.len() / 512,
+                &mut ns,
+            )
+        },
+        "Metal DFlash2 draft block failed: {}",
+        command_error()
+    );
+    GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    Ok(())
 }
 
 pub(super) fn dispatch_moe(

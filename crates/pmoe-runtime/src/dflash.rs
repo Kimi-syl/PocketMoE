@@ -248,6 +248,52 @@ impl Block {
             context: VecDeque::new(),
         })
     }
+    /// The hosted DFlash2 file stores every block matrix as Q8_0.
+    fn can_fuse(&self) -> bool {
+        let q8 = pmoe_quant::Kind::Q8_0;
+        pmoe_metal::can_dispatch()
+            && self.attn.proj.shape.kind == q8
+            && self.ffn.proj.shape.kind == q8
+            && [
+                &self.q, &self.k, &self.v, &self.out, &self.gate, &self.up, &self.down,
+            ]
+            .iter()
+            .all(|m| m.shape.kind == q8)
+    }
+    fn run_fused(&self, h: &mut [Vec<f32>], pos: usize, context: &mut Vec<f32>) -> Result<()> {
+        context.clear();
+        context.reserve(self.context.len() * 512);
+        for pair in &self.context {
+            context.extend_from_slice(&pair.k);
+            context.extend_from_slice(&pair.v);
+        }
+        let mut flat = Vec::with_capacity(h.len() * 2048);
+        for row in h.iter() {
+            flat.extend_from_slice(row);
+        }
+        let block = pmoe_metal::DraftBlock {
+            gamma_attn: &self.gamma,
+            gamma_ffn: &self.ffn_gamma,
+            gamma_q: &self.q_gamma,
+            gamma_k: &self.k_gamma,
+            base_attn: &self.attn.base,
+            base_ffn: &self.ffn.base,
+            attn_proj: &self.attn.proj.data,
+            q: &self.q.data,
+            k: &self.k.data,
+            v: &self.v.data,
+            out: &self.out.data,
+            ffn_proj: &self.ffn.proj.data,
+            gate: &self.gate.data,
+            up: &self.up.data,
+            down: &self.down.data,
+        };
+        pmoe_metal::draft_block(&block, &mut flat, h.len(), pos, context)?;
+        for (row, src) in h.iter_mut().zip(flat.chunks_exact(2048)) {
+            row.copy_from_slice(src);
+        }
+        Ok(())
+    }
     fn run(&self, h: &mut [Vec<f32>], pos: usize) {
         let mut x = h.to_vec();
         for row in &mut x {
@@ -498,8 +544,14 @@ impl Draft {
         };
         let mut h = vec![embedding(self.mask)?; n + 1];
         h[0] = embedding(anchor)?;
+        let fused = self.blocks.iter().all(Block::can_fuse);
+        let mut context = Vec::new();
         for block in &self.blocks {
-            block.run(&mut h, self.pos);
+            // A failed fused command leaves h untouched; the CPU block then
+            // computes the same stage without changing the draft policy.
+            if !fused || block.run_fused(&mut h, self.pos, &mut context).is_err() {
+                block.run(&mut h, self.pos);
+            }
         }
         let mut result = Vec::with_capacity(n);
         let mut prev = anchor;

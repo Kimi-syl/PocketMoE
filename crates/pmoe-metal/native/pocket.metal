@@ -1686,3 +1686,175 @@ kernel void pmoe_pool_scores(
     if (lane == 0) out[dst] = float2((sum.x + sum.y) + (sum.z + sum.w),
                                      (mag.x + mag.y) + (mag.z + mag.w));
 }
+
+// ---------- DFlash2 draft block (Q8_0 weights, one command per block) ----------
+#pragma METAL fp math_mode(fast)
+struct DraftParams { uint tokens, pos, ctx; };
+
+inline void draft_attend(float4 q4, device const float *kp, device const float *vp,
+                         uint lane, thread float &peak, thread float &mass, thread float4 &acc)
+{
+    float4 k4 = ((device const float4 *)kp)[lane];
+    float dotv = fma(q4.x, k4.x, fma(q4.y, k4.y, fma(q4.z, k4.z, q4.w * k4.w)));
+    float s = simd_sum(dotv) * 0.08838834764831845f;
+    float np = max(peak, s);
+    float corr = exp(peak - np);
+    float w = exp(s - np);
+    float4 v4 = ((device const float4 *)vp)[lane];
+    mass = mass * corr + w;
+    acc = fma(v4, w, acc * corr);
+    peak = np;
+}
+
+kernel void draft_norm_quant(
+    device const float *x [[buffer(0)]],
+    device const float *gamma [[buffer(1)]],
+    device float *normOut [[buffer(2)]],
+    device char *qOut [[buffer(3)]],
+    device float *dOut [[buffer(4)]],
+    constant DraftParams &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint t = tid / 32, lane = uint(simdLane);
+    if (t >= p.tokens) return;
+    device const float *xr = x + t * 2048;
+    device float *nr = normOut + t * 2048;
+    device char *qr = qOut + t * 2048;
+    float sumSq = 0.0f;
+    for (uint k = 0; k < 64; ++k) {
+        float v = xr[k * 32 + lane];
+        sumSq = fma(v, v, sumSq);
+    }
+    float inv = precise::rsqrt(simd_sum(sumSq) * (1.0f / 2048.0f) + 1e-6f);
+    for (uint k = 0; k < 64; ++k) {
+        uint idx = k * 32 + lane;
+        float v = (xr[idx] * inv) * gamma[idx];
+        nr[idx] = v;
+        float maxAbs = simd_max(fabs(v));
+        float d = float(half(maxAbs * (1.0f / 127.0f)));
+        float invq = (maxAbs > 0.0f) ? (127.0f / maxAbs) : 0.0f;
+        qr[idx] = char(clamp(int(round(v * invq)), -127, 127));
+        if (lane == 0) dOut[t * 64 + k] = d;
+    }
+}
+
+kernel void draft_conv_input(
+    device const float *x [[buffer(0)]],
+    device const float *coeff [[buffer(1)]],
+    device const float *base [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant DraftParams &p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint t = tid / 2048, j = tid % 2048;
+    if (t >= p.tokens) return;
+    uint g = j >> 4;
+    float v = x[t * 2048 + j] * (base[j] + coeff[t * 512 + g]);
+    if (t > 0) {
+        v += x[(t - 1) * 2048 + j] * (base[2048 + j] + coeff[t * 512 + 128 + g]);
+    }
+    out[t * 2048 + j] = v;
+}
+
+kernel void draft_conv_residual(
+    device float *h [[buffer(0)]],
+    device const float *y [[buffer(1)]],
+    device const float *coeff [[buffer(2)]],
+    device const float *base [[buffer(3)]],
+    constant DraftParams &p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint t = tid / 2048, j = tid % 2048;
+    if (t >= p.tokens) return;
+    uint g = j >> 4;
+    float v = y[t * 2048 + j] * (base[4096 + j] + coeff[t * 512 + 256 + g]);
+    if (t > 0) {
+        v += y[(t - 1) * 2048 + j] * (base[6144 + j] + coeff[t * 512 + 384 + g]);
+    }
+    h[t * 2048 + j] += v;
+}
+
+kernel void draft_norm_rope(
+    device float *q [[buffer(0)]],
+    device float *k [[buffer(1)]],
+    device const float *gammaQ [[buffer(2)]],
+    device const float *gammaK [[buffer(3)]],
+    constant DraftParams &p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint sg = tid / 32, lane = uint(simdLane);
+    if (sg >= p.tokens * 18) return;
+    uint t = sg / 18, which = sg % 18;
+    bool isQ = which < 16;
+    uint head = isQ ? which : which - 16;
+    device float *rows = (isQ ? q + t * 2048 : k + t * 256) + head * 128;
+    device const float *gamma = isQ ? gammaQ : gammaK;
+    float v0 = rows[lane], v1 = rows[32 + lane], v2 = rows[64 + lane], v3 = rows[96 + lane];
+    float inv = precise::rsqrt(
+        simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3) * (1.0f / 128.0f) + 1e-6f);
+    v0 *= inv * gamma[lane];
+    v1 *= inv * gamma[32 + lane];
+    v2 *= inv * gamma[64 + lane];
+    v3 *= inv * gamma[96 + lane];
+    float pos = float(p.pos + t);
+    float theta0 = pos * precise::pow(10000000.0f, -2.0f * float(lane) / 128.0f);
+    float theta1 = pos * precise::pow(10000000.0f, -2.0f * float(lane + 32) / 128.0f);
+    float s0 = precise::sin(theta0), c0 = precise::cos(theta0);
+    float s1 = precise::sin(theta1), c1 = precise::cos(theta1);
+    rows[lane] = v0 * c0 - v2 * s0;
+    rows[64 + lane] = v0 * s0 + v2 * c0;
+    rows[32 + lane] = v1 * c1 - v3 * s1;
+    rows[96 + lane] = v1 * s1 + v3 * c1;
+}
+
+kernel void draft_attention(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *ctx [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    constant DraftParams &p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint sg = tid / 32, lane = uint(simdLane);
+    if (sg >= p.tokens * 16) return;
+    uint token = sg / 16, head = sg % 16, kvh = head / 8;
+    float4 q4 = ((device const float4 *)(q + token * 2048 + head * 128))[lane];
+    float4 acc = 0.0f;
+    float peak = -INFINITY, mass = 0.0f;
+    for (uint i = 0; i < p.ctx; ++i) {
+        draft_attend(q4, ctx + i * 512 + kvh * 128, ctx + i * 512 + 256 + kvh * 128,
+                     lane, peak, mass, acc);
+    }
+    for (uint j = 0; j <= token; ++j) {
+        draft_attend(q4, k + j * 256 + kvh * 128, v + j * 256 + kvh * 128,
+                     lane, peak, mass, acc);
+    }
+    ((device float4 *)(out + token * 2048 + head * 128))[lane] = acc * (1.0f / mass);
+}
+
+kernel void draft_swiglu_quant(
+    device const float *gateBuf [[buffer(0)]],
+    device const float *upBuf [[buffer(1)]],
+    device char *qOut [[buffer(2)]],
+    device float *dOut [[buffer(3)]],
+    constant DraftParams &p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    ushort simdLane [[thread_index_in_simdgroup]])
+{
+    uint group = tid / 32, lane = uint(simdLane);
+    if (group >= p.tokens * 192) return;
+    uint token = group / 192, blk = group % 192;
+    uint idx = blk * 32 + lane;
+    float g = gateBuf[token * 6144 + idx];
+    float u = upBuf[token * 6144 + idx];
+    float val = (g / (1.0f + exp(-g))) * u;
+    float maxAbs = simd_max(fabs(val));
+    float d = float(half(maxAbs * (1.0f / 127.0f)));
+    float inv = (maxAbs > 0.0f) ? (127.0f / maxAbs) : 0.0f;
+    qOut[token * 6144 + idx] = char(clamp(int(round(val * inv)), -127, 127));
+    if (lane == 0) dOut[token * 192 + blk] = d;
+}
