@@ -31,8 +31,16 @@ struct DeltaStepParams {
     uint tokens, replayCount;
 };
 
-inline short4 load_short4_u(device const uchar *p) {
-    return short4(char4(*(device const packed_char4 *)p));
+inline void load_q8_8(device const uchar *p, thread short4 &w0, thread short4 &w1) {
+    ushort4 u = ushort4(*(device const packed_ushort4 *)p);
+    w0 = short4(as_type<char4>(u.xy));
+    w1 = short4(as_type<char4>(u.zw));
+}
+
+inline void load_act_8(device const char *p, thread short4 &x0, thread short4 &x1) {
+    uint2 xv = *(device const uint2 *)p;
+    x0 = short4(as_type<char4>(xv.x));
+    x1 = short4(as_type<char4>(xv.y));
 }
 
 inline uint word16(device const uchar *b) {
@@ -116,6 +124,27 @@ kernel void pmoe_f32_1(
     device const uchar *base3 = base2 + p.stride;
     float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     uint vecs = p.cols / 4;
+    if (row0 + 3 < p.rows) {
+        for (uint i = lane; i < vecs; i += 32) {
+            float4 xv = ((device const float4 *)activation)[i];
+            a0 = fma(((device const float4 *)base0)[i], xv, a0);
+            a1 = fma(((device const float4 *)base1)[i], xv, a1);
+            a2 = fma(((device const float4 *)base2)[i], xv, a2);
+            a3 = fma(((device const float4 *)base3)[i], xv, a3);
+        }
+        float4 tot = simd_sum(float4(
+            a0.x + a0.y + a0.z + a0.w,
+            a1.x + a1.y + a1.z + a1.w,
+            a2.x + a2.y + a2.z + a2.w,
+            a3.x + a3.y + a3.z + a3.w));
+        if (lane == 0) {
+            out[row0] = tot.x;
+            out[row0 + 1] = tot.y;
+            out[row0 + 2] = tot.z;
+            out[row0 + 3] = tot.w;
+        }
+        return;
+    }
     for (uint i = lane; i < vecs; i += 32) {
         float4 xv = ((device const float4 *)activation)[i];
         a0 = fma(((device const float4 *)base0)[i], xv, a0);
@@ -229,6 +258,27 @@ kernel void pmoe_bf16_1(
     device const uchar *base3 = base2 + p.stride;
     float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     uint vecs = p.cols / 4;
+    if (row0 + 3 < p.rows) {
+        for (uint i = lane; i < vecs; i += 32) {
+            float4 xv = round_bf16x4(((device const float4 *)activation)[i]);
+            a0 = fma(bf16_to_f32x4(((device const ushort4 *)base0)[i]), xv, a0);
+            a1 = fma(bf16_to_f32x4(((device const ushort4 *)base1)[i]), xv, a1);
+            a2 = fma(bf16_to_f32x4(((device const ushort4 *)base2)[i]), xv, a2);
+            a3 = fma(bf16_to_f32x4(((device const ushort4 *)base3)[i]), xv, a3);
+        }
+        float4 tot = simd_sum(float4(
+            a0.x + a0.y + a0.z + a0.w,
+            a1.x + a1.y + a1.z + a1.w,
+            a2.x + a2.y + a2.z + a2.w,
+            a3.x + a3.y + a3.z + a3.w));
+        if (lane == 0) {
+            out[row0] = tot.x;
+            out[row0 + 1] = tot.y;
+            out[row0 + 2] = tot.z;
+            out[row0 + 3] = tot.w;
+        }
+        return;
+    }
     for (uint i = lane; i < vecs; i += 32) {
         float4 xv = round_bf16x4(((device const float4 *)activation)[i]);
         a0 = fma(bf16_to_f32x4(((device const ushort4 *)base0)[i]), xv, a0);
@@ -319,11 +369,11 @@ kernel void pmoe_q8_0_1row(
     uint q_off = (lane & 3) * 8;
     float total = 0.0f;
     for (uint i = b_off; i < blocks; i += 8) {
-        device const char4 *xv = (device const char4 *)(activation + 32 * i + q_off);
-        short4 x0 = short4(xv[0]), x1 = short4(xv[1]);
+        short4 x0, x1, w0, w1;
+        load_act_8(activation + 32 * i + q_off, x0, x1);
         device const uchar *b = base + 34 * i;
-        int dp = dot_short4x2(load_short4_u(b + 2 + q_off), load_short4_u(b + 6 + q_off), x0, x1);
-        total = fma(scale16(b) * scales[i], float(dp), total);
+        load_q8_8(b + 2 + q_off, w0, w1);
+        total = fma(scale16(b) * scales[i], float(dot_short4x2(w0, w1, x0, x1)), total);
     }
     total = simd_sum(total);
     if (lane == 0) out[row] = total;
@@ -351,21 +401,21 @@ kernel void pmoe_q8_0_1(
     float4 total = 0.0f;
     if (row0 + 3 < p.rows) {
         for (uint i = b_off; i < blocks; i += 8) {
-            device const char4 *xv = (device const char4 *)(activation + 32 * i + q_off);
-            short4 x0 = short4(xv[0]), x1 = short4(xv[1]);
+            short4 x0, x1, w0, w1;
+            load_act_8(activation + 32 * i + q_off, x0, x1);
             float sc = scales[i];
             device const uchar *b0 = base0 + 34 * i;
             device const uchar *b1 = base1 + 34 * i;
             device const uchar *b2 = base2 + 34 * i;
             device const uchar *b3 = base3 + 34 * i;
-            int d0 = dot_short4x2(load_short4_u(b0 + 2 + q_off), load_short4_u(b0 + 6 + q_off), x0, x1);
-            int d1 = dot_short4x2(load_short4_u(b1 + 2 + q_off), load_short4_u(b1 + 6 + q_off), x0, x1);
-            int d2 = dot_short4x2(load_short4_u(b2 + 2 + q_off), load_short4_u(b2 + 6 + q_off), x0, x1);
-            int d3 = dot_short4x2(load_short4_u(b3 + 2 + q_off), load_short4_u(b3 + 6 + q_off), x0, x1);
-            total.x = fma(scale16(b0) * sc, float(d0), total.x);
-            total.y = fma(scale16(b1) * sc, float(d1), total.y);
-            total.z = fma(scale16(b2) * sc, float(d2), total.z);
-            total.w = fma(scale16(b3) * sc, float(d3), total.w);
+            load_q8_8(b0 + 2 + q_off, w0, w1);
+            total.x = fma(scale16(b0) * sc, float(dot_short4x2(w0, w1, x0, x1)), total.x);
+            load_q8_8(b1 + 2 + q_off, w0, w1);
+            total.y = fma(scale16(b1) * sc, float(dot_short4x2(w0, w1, x0, x1)), total.y);
+            load_q8_8(b2 + 2 + q_off, w0, w1);
+            total.z = fma(scale16(b2) * sc, float(dot_short4x2(w0, w1, x0, x1)), total.z);
+            load_q8_8(b3 + 2 + q_off, w0, w1);
+            total.w = fma(scale16(b3) * sc, float(dot_short4x2(w0, w1, x0, x1)), total.w);
         }
         total = simd_sum(total);
         if (lane == 0) {
@@ -379,21 +429,21 @@ kernel void pmoe_q8_0_1(
     bool has1 = (row0 + 1) < p.rows;
     bool has2 = (row0 + 2) < p.rows;
     for (uint i = b_off; i < blocks; i += 8) {
-        device const char4 *xv = (device const char4 *)(activation + 32 * i + q_off);
-        short4 x0 = short4(xv[0]), x1 = short4(xv[1]);
+        short4 x0, x1, w0, w1;
+        load_act_8(activation + 32 * i + q_off, x0, x1);
         float sc = scales[i];
         device const uchar *b0 = base0 + 34 * i;
-        int d0 = dot_short4x2(load_short4_u(b0 + 2 + q_off), load_short4_u(b0 + 6 + q_off), x0, x1);
-        total.x = fma(scale16(b0) * sc, float(d0), total.x);
+        load_q8_8(b0 + 2 + q_off, w0, w1);
+        total.x = fma(scale16(b0) * sc, float(dot_short4x2(w0, w1, x0, x1)), total.x);
         if (has1) {
             device const uchar *b1 = base1 + 34 * i;
-            int d1 = dot_short4x2(load_short4_u(b1 + 2 + q_off), load_short4_u(b1 + 6 + q_off), x0, x1);
-            total.y = fma(scale16(b1) * sc, float(d1), total.y);
+            load_q8_8(b1 + 2 + q_off, w0, w1);
+            total.y = fma(scale16(b1) * sc, float(dot_short4x2(w0, w1, x0, x1)), total.y);
         }
         if (has2) {
             device const uchar *b2 = base2 + 34 * i;
-            int d2 = dot_short4x2(load_short4_u(b2 + 2 + q_off), load_short4_u(b2 + 6 + q_off), x0, x1);
-            total.z = fma(scale16(b2) * sc, float(d2), total.z);
+            load_q8_8(b2 + 2 + q_off, w0, w1);
+            total.z = fma(scale16(b2) * sc, float(dot_short4x2(w0, w1, x0, x1)), total.z);
         }
     }
     total = simd_sum(total);
@@ -428,13 +478,11 @@ inline void q8_group(device const uchar *weights, device const char *activation,
         device const char *xbase = activation + 32 * i + q_off;
         #pragma unroll
         for (uint t = 0; t < N; ++t) {
-            device const char4 *xv = (device const char4 *)(xbase + t * p.qStep);
-            x0[t] = short4(xv[0]);
-            x1[t] = short4(xv[1]);
+            load_act_8(xbase + t * p.qStep, x0[t], x1[t]);
         }
         device const uchar *b0 = base0 + 34 * i;
-        short4 w0 = load_short4_u(b0 + 2 + q_off);
-        short4 w1 = load_short4_u(b0 + 6 + q_off);
+        short4 w0, w1;
+        load_q8_8(b0 + 2 + q_off, w0, w1);
         float4 s0 = scale16(b0) * sc;
         #pragma unroll
         for (uint t = 0; t < N; ++t) {
@@ -442,8 +490,7 @@ inline void q8_group(device const uchar *weights, device const char *activation,
         }
         if (has1) {
             device const uchar *b1 = base1 + 34 * i;
-            w0 = load_short4_u(b1 + 2 + q_off);
-            w1 = load_short4_u(b1 + 6 + q_off);
+            load_q8_8(b1 + 2 + q_off, w0, w1);
             float4 s1 = scale16(b1) * sc;
             #pragma unroll
             for (uint t = 0; t < N; ++t) {
