@@ -512,8 +512,9 @@ impl Moe {
         stats.requests = leases.len() as u64;
         stats.cache_hits = leases.iter().filter(|l| l.hit).count();
         stats.prefetch_hits = leases.iter().filter(|l| l.predicted).count();
+        ring.observe_experts(self.id, &selected);
         if let (Some(layer), Some(nlogits)) = (next, next_logits) {
-            for id in top(&nlogits, 8) {
+            for id in ring.rank_prefetch(layer.id, std::slice::from_ref(&nlogits), 8) {
                 ring.prefetch(Key(layer.id, id))?;
             }
         }
@@ -700,6 +701,10 @@ impl Moe {
             }
             weights.push(w);
         }
+        ring.observe_experts(
+            self.id,
+            &unique.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        );
         let max_pin = ring.capacity().saturating_sub(8).max(8);
         let use_metal = pmoe_metal::can_dispatch()
             && self
@@ -722,20 +727,8 @@ impl Moe {
             stats.cache_hits += leases.iter().filter(|l| l.hit).count();
             stats.prefetch_hits += leases.iter().filter(|l| l.predicted).count();
             if let (Some(layer), Some(nxt_list)) = (next, next_router_logits.as_ref()) {
-                let mut seen = [false; 256];
-                let mut prefetched_count = 0usize;
-                for nlogits in nxt_list {
-                    if prefetched_count == 16 {
-                        break;
-                    }
-                    for id in top(nlogits, 8) {
-                        if !seen[id] && prefetched_count < 16 {
-                            seen[id] = true;
-                            if ring.prefetch(Key(layer.id, id))? {
-                                prefetched_count += 1;
-                            }
-                        }
-                    }
+                for id in ring.rank_prefetch(layer.id, nxt_list, 16) {
+                    ring.prefetch(Key(layer.id, id))?;
                 }
             }
             let alphas: Vec<f32> = xs
@@ -961,20 +954,8 @@ impl Moe {
             if chunk_idx == 0
                 && let (Some(layer), Some(nxt_list)) = (next, next_router_logits.as_ref())
             {
-                let mut seen = [false; 256];
-                let mut prefetched_count = 0usize;
-                for nlogits in nxt_list {
-                    if prefetched_count == 16 {
-                        break;
-                    }
-                    for id in top(nlogits, 8) {
-                        if !seen[id] && prefetched_count < 16 {
-                            seen[id] = true;
-                            if ring.prefetch(Key(layer.id, id))? {
-                                prefetched_count += 1;
-                            }
-                        }
-                    }
+                for id in ring.rank_prefetch(layer.id, nxt_list, 16) {
+                    ring.prefetch(Key(layer.id, id))?;
                 }
             }
             let compute_routed = || -> Result<(Vec<(usize, usize, Vec<f32>)>, u64)> {
