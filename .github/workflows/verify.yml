@@ -51,6 +51,8 @@ jobs:
             include/pocketmoe.h
       - name: Compare real GPU kernels with CPU (requires a Metal device)
         run: cargo test --locked --release -p pmoe-metal --features metal --test parity -- --nocapture --test-threads=1
+      - name: Compare long-context Metal attention with the paired ARM path
+        run: cargo test --locked --release -p pmoe-runtime --features metal --lib compare_sparse_attention -- --ignored --nocapture
       - name: Check ARM expert kernels against the portable dot products
         run: cargo test --locked --release -p pmoe-quant --test simd
       - name: Benchmark direct and adaptive decode with Qwen4 on Metal

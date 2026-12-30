@@ -8,6 +8,69 @@ use rayon::prelude::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    #[test]
+    #[ignore = "requires an Apple Metal device"]
+    fn compare_sparse_attention() -> Result<()> {
+        crate::enable_metal()?;
+        let mut seq = Sequence::new(4096)?;
+        let mut seed = 51u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 8388608. - 1.
+        };
+        for pos in 0..4096 {
+            let k = std::array::from_fn::<_, 512, _>(|_| sample());
+            let v = std::array::from_fn::<_, 512, _>(|_| sample());
+            seq.store_at(0, pos, &k, &v, &[0.; 128])?;
+        }
+        let mut all: Vec<_> = (0..4)
+            .map(|_| PreparedQuery {
+                q: (0..8192).map(|_| sample()).collect(),
+                visible: vec![],
+            })
+            .collect();
+        for n in [1, 4] {
+            for keys in [128, 256, 512, 1024, 2048] {
+                for (t, q) in all.iter_mut().enumerate() {
+                    q.visible = (0..keys + t).map(|i| i / 4 * 7 + i % 4).collect();
+                }
+                let batch = &all[..n];
+                let mut times = [Vec::new(), Vec::new()];
+                let mut max_error = 0f32;
+                for trial in 0..9 {
+                    let mut pair = [vec![], vec![]];
+                    for mode in [trial % 2, 1 - trial % 2] {
+                        let start = std::time::Instant::now();
+                        pair[mode] = if mode == 0 {
+                            batch.iter().map(|q| q.cpu(&seq, 0)).collect()
+                        } else {
+                            PreparedQuery::gpu(batch, &seq, 0)?
+                        };
+                        if trial > 1 {
+                            times[mode].push(start.elapsed().as_micros());
+                        }
+                    }
+                    for (a, b) in pair[0].iter().zip(&pair[1]) {
+                        assert!(crate::cosine(a, b)? > 0.999999);
+                        for (x, y) in a.iter().zip(b) {
+                            max_error = max_error.max((x - y).abs());
+                        }
+                    }
+                }
+                for t in &mut times {
+                    t.sort_unstable();
+                }
+                assert!(max_error < 0.00003);
+                eprintln!(
+                    "sparse attention n={n} keys={keys} median_us cpu={} metal={} max_diff={max_error:.8}",
+                    times[0][3], times[1][3]
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn first_sparse_pool() {
         assert!(!needs_query(2048));
@@ -60,7 +123,7 @@ mod tests {
             select_samples.push(start.elapsed().as_micros());
             assert_eq!(ids.len(), 2048);
             let start = std::time::Instant::now();
-            let y = qsa.attend_one(
+            let query = qsa.prepare(
                 Some(qsa.iq.mv(&x[..2048])),
                 x[..8192].to_vec(),
                 x[..512].to_vec(),
@@ -70,6 +133,7 @@ mod tests {
                 0,
                 pos,
             )?;
+            let y = query.cpu(&seq, 0);
             samples.push(start.elapsed().as_micros());
             assert!(y.iter().all(|a| a.is_finite()));
             for v in y {
@@ -191,7 +255,7 @@ impl Qsa {
             .chain((4 * pools..count).rev())
             .collect())
     }
-    fn attend_one(
+    fn prepare(
         &self,
         iq: Option<Vec<f32>>,
         mut q: Vec<f32>,
@@ -201,7 +265,7 @@ impl Qsa {
         seq: &mut Sequence,
         slot: usize,
         pos: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<PreparedQuery> {
         for h in k.chunks_exact_mut(256) {
             norm(h, &self.kn);
             rope(h, pos);
@@ -212,64 +276,13 @@ impl Qsa {
         }
         seq.store_at(slot, pos, &k, &v, ik)?;
         let visible = self.select_at(iq, seq, slot, pos)?;
-        let mut y = vec![0.; 4096];
-        // Neighboring query heads share the same KV head. Read and decode
-        // each value once per pair while preserving online softmax order.
-        y.par_chunks_exact_mut(512)
-            .zip(q.par_chunks_exact_mut(1024))
-            .enumerate()
-            .for_each(|(pair, (outputs, rows))| {
-                let (left, right) = rows.split_at_mut(512);
-                let prep = |row: &mut [f32]| {
-                    norm(row, &self.qn);
-                    rope(row, pos);
-                    hadamard(row);
-                };
-                let (q0, g0) = left.split_at_mut(256);
-                let (q1, g1) = right.split_at_mut(256);
-                prep(q0);
-                prep(q1);
-                let inputs = [Input::new(Kind::Q4_0, q0), Input::new(Kind::Q4_0, q1)];
-                let mut peaks = [f32::NEG_INFINITY; 2];
-                let mut masses = [0f32; 2];
-                let mut value = [0.; 256];
-                for &t in &visible {
-                    let key = seq.kv(slot, t, pair / 4, false);
-                    let scores = inputs[0].kv_scores(&inputs[1], key);
-                    Kind::Q4_0
-                        .decode(seq.kv(slot, t, pair / 4, true), &mut value)
-                        .unwrap();
-                    for (j, out) in outputs.chunks_exact_mut(256).enumerate() {
-                        let score = scores[j] / 16.;
-                        if score > peaks[j] {
-                            let factor = (peaks[j] - score).exp();
-                            for a in &mut *out {
-                                *a *= factor;
-                            }
-                            masses[j] *= factor;
-                            peaks[j] = score;
-                        }
-                        let prob = (score - peaks[j]).exp();
-                        masses[j] += prob;
-                        for (a, b) in out.iter_mut().zip(&value) {
-                            *a += prob * b;
-                        }
-                    }
-                }
-                for ((out, gate), mass) in outputs.chunks_exact_mut(256).zip([g0, g1]).zip(masses) {
-                    let scale = mass.recip();
-                    for a in &mut *out {
-                        *a *= scale;
-                    }
-                    for v in out.chunks_exact_mut(64) {
-                        hadamard(v);
-                    }
-                    for (a, b) in out.iter_mut().zip(gate) {
-                        *a *= sigmoid(*b);
-                    }
-                }
-            });
-        Ok(y)
+        for head in q.chunks_exact_mut(512) {
+            let query = &mut head[..256];
+            norm(query, &self.qn);
+            rope(query, pos);
+            hadamard(query);
+        }
+        Ok(PreparedQuery { q, visible })
     }
     pub(crate) fn input_projections(&self, end: usize) -> Vec<pmoe_metal::Projection<'_>> {
         let mut projections = Vec::with_capacity(5);
@@ -291,6 +304,7 @@ impl Qsa {
         seq: &mut Sequence,
         slot: usize,
         base_pos: usize,
+        allow_metal: bool,
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, &Matrix)> {
         let QsaInputs {
             inject,
@@ -301,9 +315,23 @@ impl Qsa {
             iqs,
         } = inputs;
         let mut iq = iqs.unwrap_or_default().into_iter();
-        let mut ys = Vec::with_capacity(qs.len());
+        let mut prepared = Vec::with_capacity(qs.len());
         for (i, (((q, k), v), ik)) in qs.into_iter().zip(ks).zip(vs).zip(&iks).enumerate() {
-            ys.push(self.attend_one(iq.next(), q, k, v, ik, seq, slot, base_pos + i)?);
+            // Select before publishing the next position so a verification
+            // batch can never read the next token's key or indexer entry.
+            prepared.push(self.prepare(iq.next(), q, k, v, ik, seq, slot, base_pos + i)?);
+        }
+        let mut ys = Vec::with_capacity(prepared.len());
+        for queries in prepared.chunks(4) {
+            if allow_metal
+                && pmoe_metal::can_dispatch()
+                && queries[0].visible.len() >= 1024
+                && let Ok(result) = PreparedQuery::gpu(queries, seq, slot)
+            {
+                ys.extend(result);
+            } else {
+                ys.extend(queries.iter().map(|q| q.cpu(seq, slot)));
+            }
         }
         Ok((ys, inject, &self.out))
     }
@@ -340,5 +368,83 @@ impl Qsa {
                 iqs: None,
             }
         }
+    }
+}
+
+struct PreparedQuery {
+    q: Vec<f32>,
+    visible: Vec<usize>,
+}
+impl PreparedQuery {
+    fn finish(&self, y: &mut [f32]) {
+        for (out, row) in y.chunks_exact_mut(256).zip(self.q.chunks_exact(512)) {
+            for v in out.chunks_exact_mut(64) {
+                hadamard(v);
+            }
+            for (a, b) in out.iter_mut().zip(&row[256..]) {
+                *a *= sigmoid(*b);
+            }
+        }
+    }
+    fn gpu(queries: &[Self], seq: &Sequence, slot: usize) -> Result<Vec<Vec<f32>>> {
+        let batch: Vec<_> = queries
+            .iter()
+            .map(|q| pmoe_metal::SparseQuery {
+                heads: std::array::from_fn(|h| &q.q[512 * h..512 * h + 256]),
+                rows: q.visible.iter().map(|&t| seq.kv_row(slot, t)).collect(),
+            })
+            .collect();
+        let mut output = pmoe_metal::sparse_attention(&batch)?;
+        for (q, y) in queries.iter().zip(&mut output) {
+            q.finish(y);
+        }
+        Ok(output)
+    }
+    fn cpu(&self, seq: &Sequence, slot: usize) -> Vec<f32> {
+        let mut y = vec![0.; 4096];
+        // Neighboring query heads share the same KV head. Read and decode
+        // each value once per pair while preserving online softmax order.
+        y.par_chunks_exact_mut(512)
+            .zip(self.q.par_chunks_exact(1024))
+            .enumerate()
+            .for_each(|(pair, (outputs, rows))| {
+                let q0 = &rows[..256];
+                let q1 = &rows[512..768];
+                let inputs = [Input::new(Kind::Q4_0, q0), Input::new(Kind::Q4_0, q1)];
+                let mut peaks = [f32::NEG_INFINITY; 2];
+                let mut masses = [0f32; 2];
+                let mut value = [0.; 256];
+                for &t in &self.visible {
+                    let key = seq.kv(slot, t, pair / 4, false);
+                    let scores = inputs[0].kv_scores(&inputs[1], key);
+                    Kind::Q4_0
+                        .decode(seq.kv(slot, t, pair / 4, true), &mut value)
+                        .unwrap();
+                    for (j, out) in outputs.chunks_exact_mut(256).enumerate() {
+                        let score = scores[j] / 16.;
+                        if score > peaks[j] {
+                            let factor = (peaks[j] - score).exp();
+                            for a in &mut *out {
+                                *a *= factor;
+                            }
+                            masses[j] *= factor;
+                            peaks[j] = score;
+                        }
+                        let prob = (score - peaks[j]).exp();
+                        masses[j] += prob;
+                        for (a, b) in out.iter_mut().zip(&value) {
+                            *a += prob * b;
+                        }
+                    }
+                }
+                for (out, mass) in outputs.chunks_exact_mut(256).zip(masses) {
+                    let scale = mass.recip();
+                    for a in &mut *out {
+                        *a *= scale;
+                    }
+                }
+            });
+        self.finish(&mut y);
+        y
     }
 }
